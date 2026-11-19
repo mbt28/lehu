@@ -114,6 +114,9 @@ export global Bridge {
     // Settings > System: a mouse as a pointer (mouse.enabled), where the
     // display has a cursor plane to show it on, and its auto-hide.
     in property <bool> mouse-available;
+    // The display can show the map (it has a plane under the screens):
+    // Home and Settings offer it.
+    in property <bool> map-offered: true;
     in property <bool> mouse-on;
     in property <bool> mouse-autohide;
     in property <bool> volume-bar;            // up for a moment after a change
@@ -1579,7 +1582,7 @@ component ScreenHome inherits Rectangle {
                     sub: Bridge.phones-summary;
                     clicked => { Bridge.screen = 10; }
                 }
-                Tile {
+                if Bridge.map-offered: Tile {
                     ring-key: "map";
                     icon: "map";
                     title: "Map";
@@ -1705,7 +1708,7 @@ component ScreenSettings inherits ListPage {
         value: Bridge.fps-label;
         clicked => { Bridge.screen = 8; }
     }
-    NavRow {
+    if Bridge.map-offered: NavRow {
         ring-key: "map";
         icon: "map";
         label: "Map";

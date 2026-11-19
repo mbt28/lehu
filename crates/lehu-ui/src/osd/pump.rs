@@ -92,6 +92,10 @@ impl<H: Host> State<H> {
             self.p_turning = Some(turning);
             bridge.set_turning_choice(turning);
         }
+        let offered = self.host.map_offered();
+        if bridge.get_map_offered() != offered {
+            bridge.set_map_offered(offered);
+        }
         let m = &self.host.settings().mouse;
         let mouse = (self.host.mouse_available(), m.enabled, m.autohide);
         if Some(mouse) != self.p_mouse {

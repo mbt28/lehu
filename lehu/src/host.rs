@@ -2065,6 +2065,10 @@ impl Host for AppHost {
         self.map_cursor_available()
     }
 
+    fn map_offered(&self) -> bool {
+        self.map_display.as_ref().is_none_or(|d| d.has_video())
+    }
+
     fn map_cursor_available(&self) -> bool {
         self.map_display
             .as_ref()

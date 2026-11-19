@@ -2451,6 +2451,12 @@ fn the_home_tiles_follow_the_session_and_what_plays() {
     };
     // No phone: Connect (wide), Phones, Map, Settings.
     assert_eq!(stops(&mut osd), ["connect", "phones", "map", "settings"]);
+    // A display that cannot show the map does not offer it.
+    osd.host_mut().map_offered = false;
+    tick(&mut osd);
+    assert_eq!(stops(&mut osd), ["connect", "phones", "settings"]);
+    osd.host_mut().map_offered = true;
+    tick(&mut osd);
     assert_eq!(
         prop!(osd, get_bt_name),
         "LEHU",

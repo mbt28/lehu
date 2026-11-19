@@ -120,6 +120,7 @@ pub struct TestHost {
     pub map_voices: Vec<crate::host::MapVoice>,
     /// Over the map while there is no picture.
     pub map_note: String,
+    pub map_offered: bool,
     pub learned_key: Option<u32>,
 
     pub bt_available: bool,
@@ -212,6 +213,7 @@ impl TestHost {
             map_voice: true,
             map_voices: Vec::new(),
             map_note: String::new(),
+            map_offered: true,
             learned_key: None,
             bt_available: true,
             bt_gen: 1,
@@ -494,6 +496,10 @@ impl Host for TestHost {
 
     fn mouse_available(&self) -> bool {
         true
+    }
+
+    fn map_offered(&self) -> bool {
+        self.map_offered
     }
 
     fn map_away(&self) -> bool {

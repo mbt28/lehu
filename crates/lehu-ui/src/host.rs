@@ -597,6 +597,11 @@ pub trait Host {
     fn map_cursor_available(&self) -> bool {
         false
     }
+    /// The display can show the map: Home and Settings offer it. Not
+    /// where the screens have the display's only plane.
+    fn map_offered(&self) -> bool {
+        true
+    }
     /// The display has a cursor plane to show a mouse pointer on:
     /// Settings > System offers the mouse.
     fn mouse_available(&self) -> bool {
