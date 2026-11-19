@@ -382,6 +382,9 @@ pub struct Display {
     video_props: PlaneProps,
     /// The video plane takes RGB565: the placeholder's format, else XRGB8888.
     video_rgb565: bool,
+    /// The display has one plane only and the screens have it: nothing
+    /// is shown on the video plane (`has_video`).
+    shared: bool,
     ui_plane: Option<UiPlane>,
     /// A plane with per-pixel alpha between the video and the UI (the
     /// map's marker): its id and properties.
@@ -634,7 +637,19 @@ impl Display {
         };
         let ui = primary
             .filter(|(p, _)| *p != video_plane)
-            .or_else(|| overlays.into_iter().find(|(p, _)| *p != video_plane));
+            .or_else(|| overlays.iter().copied().find(|(p, _)| *p != video_plane));
+        // No plane besides the video's (a composite output's one plane):
+        // the screens on that one, if it takes RGB, and no video.
+        let (ui, shared) = match ui {
+            Some(u) => (Some(u), false),
+            None => {
+                let own = primary
+                    .into_iter()
+                    .chain(overlays)
+                    .find(|(p, _)| *p == video_plane);
+                (own, own.is_some())
+            }
+        };
         // The sprite plane: another overlay that takes ARGB8888.
         let mut sprite = None;
         for p in card
@@ -717,6 +732,12 @@ impl Display {
 
         let video_id = u32::from(video_plane);
         match &ui_plane {
+            Some(u) if shared => log::info!(
+                "{path}: crtc {} {width}x{height}, one plane only: the screens on plane {} ({}), no video",
+                u32::from(crtc),
+                u.id,
+                u.format
+            ),
             Some(u) => log::info!(
                 "{path}: crtc {} {width}x{height}, video plane {video_id}, ui plane {} ({})",
                 u32::from(crtc),
@@ -744,6 +765,7 @@ impl Display {
             video_plane: video_id,
             video_props,
             video_rgb565,
+            shared,
             ui_plane,
             sprite_plane: sprite,
             cursor_plane: cursor,
@@ -809,8 +831,16 @@ impl Display {
         (self.width_mm, self.height_mm)
     }
 
-    /// Whether there is an overlay plane for the UI. Without one every UI
-    /// call is a no-op that returns false.
+    /// Whether there is a plane for pictures under the screens: the
+    /// phone's, the camera's, the map. Not where the display has one plane
+    /// only, which the screens have; every show of a frame or a canvas
+    /// then fails.
+    pub fn has_video(&self) -> bool {
+        !self.shared
+    }
+
+    /// Whether there is a plane for the UI. Without one every UI call is
+    /// a no-op that returns false.
     pub fn has_ui(&self) -> bool {
         self.ui_plane.is_some()
     }
@@ -1017,7 +1047,7 @@ impl Display {
                 Err(e) => err = Some(e),
             }
         }
-        if !shown && !st.modeset_done {
+        if !shown && !st.modeset_done && !self.shared {
             // The UI-only modeset was refused: enable the video plane too,
             // with the black placeholder. The first real frame replaces it.
             if st.placeholder.is_none() {
@@ -1159,6 +1189,9 @@ impl Display {
     }
 
     fn show_locked(&self, st: &mut State, frame: &Frame, camera: bool) -> Show {
+        if self.shared {
+            return Show::Failed;
+        }
         if let Err(e) = frame.check() {
             if !st.warned.frame {
                 st.warned.frame = true;
@@ -1786,7 +1819,8 @@ impl Display {
         sprite: Option<&Sprite<'_>>,
     ) -> Show {
         let [x, y, w, h] = src.map(u64::from);
-        if w == 0
+        if self.shared
+            || w == 0
             || h == 0
             || x + w > u64::from(canvas.width) << 16
             || y + h > u64::from(canvas.height) << 16

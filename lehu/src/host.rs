@@ -332,7 +332,8 @@ impl AppHost {
     ) -> Self {
         // A camera needs the video plane; the probe opens the device for a
         // moment, as FastCarPlay did, so the Video screen knows its rows.
-        let camera_present = display.is_some() && lehu_camera::present(&settings.camera.device);
+        let camera_present = display.as_ref().is_some_and(|d| d.has_video())
+            && lehu_camera::present(&settings.camera.device);
         let map_display = display.clone();
         let pointer_shown = false;
         let camera = display.map(Camera::new);
@@ -746,6 +747,11 @@ impl AppHost {
             self.map_note = "No display for the map".into();
             return false;
         };
+        if !display.has_video() {
+            // One plane, and the screens have it.
+            self.map_note = "This display cannot show the map".into();
+            return false;
+        }
         let dir = self.map_dir();
         let whole = match self.map_check_region(&dir) {
             Ok(whole) => whole,
