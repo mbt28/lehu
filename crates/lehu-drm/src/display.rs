@@ -83,8 +83,9 @@ struct PlaneProps {
     crtc_y: u32,
     crtc_w: u32,
     crtc_h: u32,
-    /// Not every driver has it.
-    zpos: Option<u32>,
+    /// Where the driver has it and lets it be set: its id, and the
+    /// highest value it takes.
+    zpos: Option<(u32, u64)>,
     /// `COLOR_RANGE`, where the driver has it: its id, and the values for
     /// "YCbCr limited range" and "YCbCr full range".
     color_range: Option<(u32, u64, u64)>,
@@ -444,6 +445,17 @@ fn enum_prop(
     Some((u32::from(id), of(a)?, of(b)?))
 }
 
+/// A plane's `zpos`, when it can be set: its id and its highest value.
+/// An immutable one is the driver's own order, and is left alone.
+fn zpos_prop(card: &Card, plane: plane::Handle) -> Option<(u32, u64)> {
+    let id = find_prop(card, plane, "zpos")?;
+    let info = card.get_property(id).ok()?;
+    match info.value_type() {
+        property::ValueType::UnsignedRange(_, max) if info.mutable() => Some((u32::from(id), max)),
+        _ => None,
+    }
+}
+
 fn plane_props(card: &Card, plane: plane::Handle) -> Result<PlaneProps, Error> {
     Ok(PlaneProps {
         fb: prop(card, plane, "FB_ID")?,
@@ -456,7 +468,7 @@ fn plane_props(card: &Card, plane: plane::Handle) -> Result<PlaneProps, Error> {
         crtc_y: prop(card, plane, "CRTC_Y")?,
         crtc_w: prop(card, plane, "CRTC_W")?,
         crtc_h: prop(card, plane, "CRTC_H")?,
-        zpos: find_prop(card, plane, "zpos").map(u32::from),
+        zpos: zpos_prop(card, plane),
         color_range: enum_prop(
             card,
             plane,
@@ -571,12 +583,17 @@ impl Display {
         let (width_mm, height_mm) = info.size().unwrap_or((0, 0));
 
         // Video plane: the primary that takes NV12 (routed through the
-        // front end), else any plane that does. UI plane: the first overlay
-        // with a usable RGB format, RGB565 first.
+        // front end), else any plane that does. UI plane, RGB565 first:
+        // where the video is on the primary (the F1C200s's display), the
+        // first overlay with a usable RGB format; where the video is on
+        // an overlay under the primary (Allwinner's later display engine,
+        // whose primary is the plane blended over the video one), the
+        // primary, else an overlay as before.
         let mut video = None;
         let mut video_fallback = None;
         let mut video_rgb565 = false;
-        let mut ui = None;
+        let mut overlays = Vec::new();
+        let mut primary = None;
         for p in card
             .plane_handles()
             .map_err(|e| Error::Io("GETPLANERESOURCES", e))?
@@ -596,10 +613,12 @@ impl Display {
                     video_rgb565 = has(DrmFourcc::Rgb565);
                 }
             }
-            if ui.is_none() && kind == Some(PlaneType::Overlay) {
-                let preferred = [DrmFourcc::Rgb565, DrmFourcc::Argb8888, DrmFourcc::Xrgb8888];
-                if let Some(f) = preferred.into_iter().find(|&f| has(f)) {
-                    ui = Some((p, f));
+            let preferred = [DrmFourcc::Rgb565, DrmFourcc::Argb8888, DrmFourcc::Xrgb8888];
+            if let Some(f) = preferred.into_iter().find(|&f| has(f)) {
+                match kind {
+                    Some(PlaneType::Overlay) => overlays.push((p, f)),
+                    Some(PlaneType::Primary) if primary.is_none() => primary = Some((p, f)),
+                    _ => {}
                 }
             }
         }
@@ -613,7 +632,9 @@ impl Display {
                 p
             }
         };
-        let ui = ui.filter(|(p, _)| *p != video_plane);
+        let ui = primary
+            .filter(|(p, _)| *p != video_plane)
+            .or_else(|| overlays.into_iter().find(|(p, _)| *p != video_plane));
         // The sprite plane: another overlay that takes ARGB8888.
         let mut sprite = None;
         for p in card
@@ -703,7 +724,7 @@ impl Display {
                 u.format
             ),
             None => log::warn!(
-                "{path}: crtc {} {width}x{height}, video plane {video_id}, no RGB overlay plane: the UI is disabled",
+                "{path}: crtc {} {width}x{height}, video plane {video_id}, no RGB plane besides: the UI is disabled",
                 u32::from(crtc)
             ),
         }
@@ -881,8 +902,8 @@ impl Display {
         req.add(ui.id, p.crtc_w, u64::from(r.width()));
         req.add(ui.id, p.crtc_h, u64::from(r.height()));
         // Above the video, and above the sprite between them.
-        if let Some(z) = p.zpos {
-            req.add(ui.id, z, 2);
+        if let Some((z, max)) = p.zpos {
+            req.add(ui.id, z, max.min(2));
         }
     }
 
@@ -1643,8 +1664,8 @@ impl Display {
         req.add(*id, p.crtc_y, y0 as u64);
         req.add(*id, p.crtc_w, w);
         req.add(*id, p.crtc_h, h);
-        if let Some(z) = p.zpos {
-            req.add(*id, z, 1);
+        if let Some((z, max)) = p.zpos {
+            req.add(*id, z, max.min(1));
         }
         true
     }

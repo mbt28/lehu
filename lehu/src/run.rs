@@ -302,7 +302,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
             }
         },
         _ => {
-            log::warn!("no overlay plane: running without the screens");
+            log::warn!("no plane for the screens: running without them");
             None
         }
     };
