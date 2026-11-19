@@ -595,15 +595,16 @@ impl<S: Sink> Reader<S> {
             self.open_touch(file, name);
             return;
         }
-        // Only Bluetooth HID devices are keyboards: the touchscreen's I2C
-        // device reports keys too and must not be taken, let alone grabbed.
+        // Only Bluetooth and USB HID devices are keyboards: the touchscreen's
+        // I2C device reports keys too and must not be taken, let alone grabbed.
         // A device counts when it has keys this reader uses, a hat, or a
         // wheel: a keyboard's touchpad half is read for its wheel and click.
         // A mouse counts on any bus: its moves are the pointer's.
         let pointer =
             has(&rel, evdev::REL_X) && has(&rel, evdev::REL_Y) && has(&key, evdev::BTN_LEFT);
+        let hid = bluetooth || evdev::id(fd).is_ok_and(|id| id.bustype == evdev::BUS_USB);
         if pointer
-            || bluetooth
+            || hid
                 && (keymap::useful_keys(&key)
                     || has(&abs, evdev::ABS_HAT0X)
                     || has(&abs, evdev::ABS_HAT0Y)

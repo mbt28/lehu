@@ -6,7 +6,7 @@ Menu or Home key.
 
 LEHU can be used entirely with the touch panel, or entirely with a rotary
 knob: every screen, setting, dialog and the on-screen keyboard can be
-reached either way. Bluetooth keyboards and remotes work as well.
+reached either way. Bluetooth and USB keyboards and remotes work as well.
 
 ## Home
 
