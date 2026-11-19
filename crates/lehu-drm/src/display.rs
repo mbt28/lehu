@@ -95,8 +95,33 @@ struct PlaneProps {
 struct UiPlane {
     id: u32,
     props: PlaneProps,
+    /// The pixels the screens hand over.
     format: DrmFourcc,
     bpp: u32,
+    /// What the plane scans out, where it takes no RGB (a DE2 UI channel
+    /// behind a composite encoder: AYUV only): the screens' RGB565 is
+    /// turned into it as it is written.
+    scanout: Option<DrmFourcc>,
+}
+
+/// The plane formats that are not RGB and that the screens can still be
+/// shown in: 32 bits a pixel, alpha (or nothing), Y, Cb, Cr.
+const UI_YUV: [DrmFourcc; 2] = [DrmFourcc::Ayuv, DrmFourcc::Xyuv8888];
+
+/// An RGB565 pixel as opaque AYUV, BT.601 limited range: the word whose
+/// bytes in memory are Cr, Cb, Y, A.
+fn ayuv(p: u16) -> u32 {
+    let p = i32::from(p);
+    let (r, g, b) = (p >> 11, (p >> 5) & 0x3f, p & 0x1f);
+    let (r, g, b) = (
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    );
+    let y = 16 + ((66 * r + 129 * g + 25 * b + 128) >> 8);
+    let cb = 128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8);
+    let cr = 128 + ((112 * r - 94 * g - 18 * b + 128) >> 8);
+    0xff00_0000 | (y as u32) << 16 | (cb as u32) << 8 | cr as u32
 }
 
 /// The buffers of a framebuffer, as the ioctl wants them.
@@ -292,6 +317,57 @@ impl Dumb {
             }
         }
         true
+    }
+
+    /// As `write_rows`, the source RGB565 and the buffer AYUV: `w` pixels
+    /// a row from pixel `x`.
+    fn write_rows_ayuv(
+        &self,
+        x: usize,
+        y: usize,
+        rows: usize,
+        w: usize,
+        src: &[u8],
+        src_pitch: usize,
+    ) -> bool {
+        let pitch = self.pitch as usize;
+        let Some(start) = y.checked_mul(pitch).and_then(|v| v.checked_add(x * 4)) else {
+            return false;
+        };
+        let (Some(need), Some(have)) = (
+            band::span(rows, w * 4, pitch),
+            band::span(rows, w * 2, src_pitch),
+        ) else {
+            return false;
+        };
+        if have > src.len() || start.checked_add(need).is_none_or(|end| end > self.size) {
+            return false;
+        }
+        for r in 0..rows {
+            let from = &src[r * src_pitch..r * src_pitch + w * 2];
+            // SAFETY: the row was checked against the mapping above; it is
+            // page aligned and its pitch a multiple of 4, so the words are
+            // aligned; a heap slice never overlaps the mapping.
+            let to = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.map.as_ptr().add(start + r * pitch).cast::<u32>(),
+                    w,
+                )
+            };
+            for (d, s) in to.iter_mut().zip(from.chunks_exact(2)) {
+                *d = ayuv(u16::from_le_bytes([s[0], s[1]])).to_le();
+            }
+        }
+        true
+    }
+
+    /// The whole buffer black, in AYUV (zeros are green there).
+    fn fill_ayuv_black(&self) {
+        // SAFETY: the mapping is ours, `size` bytes, page aligned.
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(self.map.as_ptr().cast::<u32>(), self.size / 4)
+        };
+        words.fill(ayuv(0).to_le());
     }
 }
 
@@ -617,7 +693,7 @@ impl Display {
                 }
             }
             let preferred = [DrmFourcc::Rgb565, DrmFourcc::Argb8888, DrmFourcc::Xrgb8888];
-            if let Some(f) = preferred.into_iter().find(|&f| has(f)) {
+            if let Some(f) = preferred.into_iter().chain(UI_YUV).find(|&f| has(f)) {
                 match kind {
                     Some(PlaneType::Overlay) => overlays.push((p, f)),
                     Some(PlaneType::Primary) if primary.is_none() => primary = Some((p, f)),
@@ -635,6 +711,8 @@ impl Display {
                 p
             }
         };
+        // An overlay that takes RGB before one that has to be converted to.
+        overlays.sort_by_key(|(_, f)| UI_YUV.contains(f));
         let ui = primary
             .filter(|(p, _)| *p != video_plane)
             .or_else(|| overlays.iter().copied().find(|(p, _)| *p != video_plane));
@@ -705,12 +783,21 @@ impl Display {
 
         let video_props = plane_props(&card, video_plane)?;
         let ui_plane = match ui {
-            Some((p, format)) => Some(UiPlane {
-                id: u32::from(p),
-                props: plane_props(&card, p)?,
-                format,
-                bpp: bytes_per_pixel(format),
-            }),
+            Some((p, f)) => {
+                let scanout = UI_YUV.contains(&f).then_some(f);
+                let format = if scanout.is_some() {
+                    DrmFourcc::Rgb565
+                } else {
+                    f
+                };
+                Some(UiPlane {
+                    id: u32::from(p),
+                    props: plane_props(&card, p)?,
+                    format,
+                    bpp: bytes_per_pixel(format),
+                    scanout,
+                })
+            }
             None => None,
         };
         let crtc_mode = prop(&card, crtc, "MODE_ID")?;
@@ -725,7 +812,14 @@ impl Display {
         };
 
         let ui_buf = match &ui_plane {
-            Some(u) => Some(Dumb::create(&card, width, height, u.format, u.bpp)?),
+            Some(u) => match u.scanout {
+                Some(f) => {
+                    let d = Dumb::create(&card, width, height, f, 4)?;
+                    d.fill_ayuv_black();
+                    Some(d)
+                }
+                None => Some(Dumb::create(&card, width, height, u.format, u.bpp)?),
+            },
             None => None,
         };
         let ui_pitch = ui_buf.as_ref().map_or(0, |d| d.pitch);
@@ -742,7 +836,7 @@ impl Display {
                 "{path}: crtc {} {width}x{height}, video plane {video_id}, ui plane {} ({})",
                 u32::from(crtc),
                 u.id,
-                u.format
+                u.scanout.unwrap_or(u.format)
             ),
             None => log::warn!(
                 "{path}: crtc {} {width}x{height}, video plane {video_id}, no RGB plane besides: the UI is disabled",
@@ -963,6 +1057,11 @@ impl Display {
         let Some(buf) = &st.ui else {
             return false;
         };
+        if ui.scanout.is_some() {
+            return buf.write_rows_ayuv(
+                x as usize, y as usize, h as usize, w as usize, pixels, pitch,
+            );
+        }
         buf.write_rows(
             x as usize * bpp,
             y as usize,
@@ -2042,6 +2141,10 @@ mod tests {
 
     #[test]
     fn pixel_sizes_follow_the_format() {
+        // Black, white and a pure red, BT.601 limited range, opaque.
+        assert_eq!(ayuv(0x0000), 0xff10_8080);
+        assert_eq!(ayuv(0xffff), 0xffeb_8080);
+        assert_eq!(ayuv(0xf800), 0xff52_5af0);
         assert_eq!(bytes_per_pixel(DrmFourcc::Rgb565), 2);
         assert_eq!(bytes_per_pixel(DrmFourcc::Argb8888), 4);
         assert_eq!(bytes_per_pixel(DrmFourcc::Xrgb8888), 4);
