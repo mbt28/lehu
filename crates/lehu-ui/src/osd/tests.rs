@@ -26,14 +26,27 @@ thread_local! {
 struct Sink(Vec<(u32, u32)>);
 
 impl Surface for Sink {
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        assert_eq!(pixels.len(), (y1 - y0) as usize * WIDTH.get() as usize);
-        self.0.push((y0, y1));
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    ) {
+        assert_eq!(stride, WIDTH.get() as usize);
+        assert!(width > 0 && height > 0 && x + width <= WIDTH.get());
+        assert_eq!(
+            pixels.len(),
+            (height as usize - 1) * stride + width as usize
+        );
+        self.0.push((y, y + height));
     }
 }
 
 fn osd(host: TestHost) -> Osd<TestHost> {
-    let mut osd = Osd::new(host, W, H).expect("the screens start");
+    let mut osd = Osd::new(host, W, H, Rotate::None).expect("the screens start");
     tick(&mut osd); // the first tick: everything pushed, no ring
     osd
 }
@@ -687,7 +700,7 @@ fn a_held_backspace_deletes_only_when_pressed_in_the_editor() {
 
 #[test]
 fn the_first_tick_pushes_the_whole_frame_and_an_unchanged_tick_nothing() {
-    let mut osd = Osd::new(TestHost::new(), W, H).expect("the screens start");
+    let mut osd = Osd::new(TestHost::new(), W, H, Rotate::None).expect("the screens start");
     let mut sink = Sink::default();
     assert!(osd.tick(false, &mut sink));
     assert_eq!(sink.0, vec![(0, H)]);
@@ -4060,7 +4073,7 @@ fn the_map_voice_steps_through_the_voices_on_the_card() {
 /// The screens on a 1600 x 600 panel.
 fn wide_osd(host: TestHost) -> Osd<TestHost> {
     WIDTH.set(1600);
-    let mut osd = Osd::new(host, 1600, 600).expect("the screens start");
+    let mut osd = Osd::new(host, 1600, 600, Rotate::None).expect("the screens start");
     tick(&mut osd);
     osd
 }

@@ -244,6 +244,23 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_on_its_side_is_asked_for_as_the_user_sees_it() {
+        use lehu_core::rotate::Rotate;
+        // A 600 x 1600 panel, 68 x 181 mm, with display.rotate: the
+        // display gives its size out as the screens', and that is what
+        // the phone is asked for, never the panel's portrait mode.
+        let f133 = decoder(Format::H264, Some((1920, 1088)));
+        for rotate in [Rotate::Right, Rotate::Left] {
+            let (w, h) = rotate.size(600, 1600);
+            let (w_mm, h_mm) = rotate.size(68, 181);
+            let mut c = Config::from_settings(&Settings::default(), Codec::H264, w, h, w_mm, h_mm);
+            c.fit_decoder(&f133);
+            assert_eq!((c.width, c.height), (1600, 600));
+            assert_eq!((c.width_mm, c.height_mm), (181, 68));
+        }
+    }
+
+    #[test]
     fn the_picture_stays_within_the_decoder() {
         // The F1C200s: H.264 on cedrus, the 800x480 panel as it is.
         let f1c = decoder(Format::H264, Some((1920, 1088)));

@@ -2,8 +2,11 @@
 // Copyright (C) 2026 Mehmet Tekbas
 //! The controller behind the screens: what FastCarPlay's slint_osd did.
 //!
-//! It owns the RGB565 frame Slint renders into and hands the rows that
-//! changed to a [`Surface`] (the DRM overlay plane). Touch and keys arrive
+//! It owns the RGB565 frame Slint renders into and hands the parts that
+//! changed to a [`Surface`] (the DRM overlay plane). For a panel mounted on
+//! its side the frame is the panel's and Slint draws the screens turned
+//! into it, in the one pass; everything else here is in the screens' own
+//! frame. Touch and keys arrive
 //! from any thread through [`Input`] and are dispatched here, on the loop
 //! thread, because Slint is single-threaded. Everything else it needs goes
 //! through [`Host`].
@@ -22,10 +25,16 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use lehu_core::rotate::Rotate;
 use lehu_core::settings::NightMode;
-use slint::platform::software_renderer::{MinimalSoftwareWindow, PhysicalRegion, Rgb565Pixel};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PhysicalRegion, RenderingRotation, Rgb565Pixel,
+};
 use slint::platform::{Key, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, LogicalPosition, ModelRc, PhysicalPosition, PhysicalSize, SharedString,
+    VecModel,
+};
 use toml::Value;
 
 use crate::host::{AudioOutput, CameraRequest, Destination, Host, MapSlot, NavCard};
@@ -54,6 +63,8 @@ mod rows;
 mod shots;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turned;
 mod update;
 mod wireless;
 
@@ -62,11 +73,54 @@ use dialog::{Ask, DialogText};
 use pick::Pick;
 use wireless::ApWrite;
 
-/// Where the rendered rows go: the overlay plane's buffer.
+/// Where what was rendered goes: the overlay plane's buffer.
 pub trait Surface {
-    /// Rows `y0..y1` of the frame changed; `pixels` holds exactly those rows,
-    /// full width, top row first. The destination is never read back.
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]);
+    /// `width` x `height` pixels at (`x`, `y`) of the frame changed, the
+    /// frame as the panel scans it (the screens turned in it where they
+    /// are). `pixels` starts at the first of them and ends at the last,
+    /// its rows `stride` pixels apart, as in the frame. The destination is
+    /// never read back.
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    );
+}
+
+/// A part of the frame, `x0..x1` by `y0..y1` of its pixels; nothing while
+/// it has no width or no height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Part {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl Part {
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    /// The smallest part that holds both.
+    fn with(self, other: Part) -> Part {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Part {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
 }
 
 /// A window of the overlay plane, in display pixels.
@@ -186,10 +240,14 @@ type Actions = Rc<RefCell<VecDeque<Action>>>;
 pub struct Osd<H: Host> {
     ui: AppWindow,
     win: Rc<MinimalSoftwareWindow>,
-    /// The complete current frame; the renderer repaints only what changed.
+    /// The complete current frame, as the panel scans it; the renderer
+    /// repaints only what changed.
     buffer: Vec<Rgb565Pixel>,
-    width: u32,
-    height: u32,
+    /// The frame's row length and its rows: the screens' width and height,
+    /// the other way round where they are turned.
+    stride: u32,
+    lines: u32,
+    rotate: Rotate,
     input: Input,
     actions: Actions,
     /// The keys of one tick, copied out of the shared queue.
@@ -237,11 +295,10 @@ struct State<H> {
     full_push: bool,
     /// The camera view coming up: the plane keeps the screen it has until
     /// the camera's first frame is under it (`release_held`); what is drawn
-    /// meanwhile -- rows held_y0..held_y1 -- is pushed then.
+    /// meanwhile -- `held_part` of the frame -- is pushed then.
     held: bool,
     held_since: u64,
-    held_y0: u32,
-    held_y1: u32,
+    held_part: Part,
     last_down: bool,
 
     // ── editor ──────────────────────────────────────────────────────────
@@ -546,8 +603,7 @@ impl<H: Host> State<H> {
             full_push: true,
             held: false,
             held_since: 0,
-            held_y0: 0,
-            held_y1: 0,
+            held_part: Part::default(),
             last_down: false,
             editing: -1,
             edit_buffer: String::with_capacity(64),
@@ -1112,8 +1168,15 @@ fn wire(ui: &AppWindow, actions: &Actions) {
 impl<H: Host> Osd<H> {
     /// The screens, `width` x `height` pixels (the panel's size, from the
     /// display, never a constant), driving `host`. Slint's platform is set
-    /// for this thread here, once per process.
-    pub fn new(host: H, width: u32, height: u32) -> Result<Self, slint::PlatformError> {
+    /// for this thread here, once per process. `rotate`: the panel is on
+    /// its side, `height` x `width` as it scans, and the screens are drawn
+    /// turned into its frame; sizes and positions stay the screens' own.
+    pub fn new(
+        host: H,
+        width: u32,
+        height: u32,
+        rotate: Rotate,
+    ) -> Result<Self, slint::PlatformError> {
         if width == 0 || height == 0 {
             return Err(slint::PlatformError::Other(
                 "the screens need a size".into(),
@@ -1141,16 +1204,23 @@ impl<H: Host> Osd<H> {
             bridge.set_dest_top(ModelRc::from(st.dest_top.clone()));
         }
         let pixels = width as usize * height as usize;
+        let (stride, lines) = rotate.size(width, height);
         log::info!(
-            "screens: {width}x{height} RGB565, {} KB frame",
-            (pixels * 2) / 1024
+            "screens: {width}x{height} RGB565, {} KB frame{}",
+            (pixels * 2) / 1024,
+            match rotate {
+                Rotate::None => "",
+                Rotate::Right => ", turned 90 degrees",
+                Rotate::Left => ", turned 270 degrees",
+            }
         );
         Ok(Self {
             ui,
             win,
             buffer: vec![Rgb565Pixel::default(); pixels],
-            width,
-            height,
+            stride,
+            lines,
+            rotate,
             input: Input::new(),
             actions,
             keys: [KeyEvent::default(); KEY_QUEUE],
@@ -1309,7 +1379,7 @@ impl<H: Host> Osd<H> {
         st.last_down = p.down;
     }
 
-    /// Render what changed into the frame and push the changed rows.
+    /// Render what changed into the frame and push the changed parts.
     fn render(&mut self, over_video: bool, surface: &mut dyn Surface) -> bool {
         let st = &mut self.st;
         let now = st.now();
@@ -1317,21 +1387,31 @@ impl<H: Host> Osd<H> {
         if st.held && (st.p_screen != CAMERA || now - st.held_since >= HOLD_MAX_MS) {
             st.held = false;
         }
-        let flush_held = !st.held && st.held_y1 > st.held_y0;
+        let flush_held = !st.held && !st.held_part.is_empty();
         // Over video only the bar's window is up: a pending whole-frame
         // push waits for the screens (copying 750 KB here would be wasted).
         let full_push = st.full_push && !over_video;
 
         // The renderer runs when something is dirty or animating; a whole
-        // push or a flush of held rows runs it too, so the frame is current.
+        // push or a flush of what was held runs it too, so the frame is
+        // current.
         if full_push || flush_held || self.ui.window().has_active_animations() {
             WindowAdapter::request_redraw(&*self.win);
         }
-        let width = self.width as usize;
+        // Turned screens are drawn turned, straight into the panel's frame:
+        // its rows are the screens' columns, and the region the renderer
+        // gives back is the frame's too.
+        let stride = self.stride as usize;
+        let rotation = match self.rotate {
+            Rotate::None => RenderingRotation::NoRotation,
+            Rotate::Right => RenderingRotation::Rotate90,
+            Rotate::Left => RenderingRotation::Rotate270,
+        };
         let buffer = &mut self.buffer;
-        let mut region: Option<PhysicalRegion> = None;
+        let mut region = PhysicalRegion::default();
         let drawn = self.win.draw_if_needed(|renderer| {
-            region = Some(renderer.render(buffer, width));
+            renderer.set_rendering_rotation(rotation);
+            region = renderer.render(buffer, stride);
         });
         if !drawn {
             return false;
@@ -1340,38 +1420,42 @@ impl<H: Host> Osd<H> {
             st.full_push = false;
         }
 
-        let (mut y0, mut y1) = if full_push {
-            (0, self.height)
-        } else {
-            band(region.as_ref(), self.height)
+        let frame = Part {
+            x0: 0,
+            y0: 0,
+            x1: self.stride,
+            y1: self.lines,
         };
-        if st.held {
-            if st.held_y1 <= st.held_y0 {
-                st.held_y0 = y0;
-                st.held_y1 = y1;
-            } else if y1 > y0 {
-                st.held_y0 = st.held_y0.min(y0);
-                st.held_y1 = st.held_y1.max(y1);
-            }
-            return false;
-        }
-        if flush_held {
-            if y1 <= y0 {
-                y0 = st.held_y0;
-                y1 = st.held_y1;
+        if full_push || flush_held || st.held {
+            // One rectangle: the frame, or what was drawn now and while
+            // the plane was held.
+            let mut part = if full_push {
+                frame
             } else {
-                y0 = y0.min(st.held_y0);
-                y1 = y1.max(st.held_y1);
+                part(
+                    region.bounding_box_origin(),
+                    region.bounding_box_size(),
+                    frame,
+                )
+            };
+            if st.held {
+                st.held_part = st.held_part.with(part);
+                return false;
             }
-            st.held_y0 = 0;
-            st.held_y1 = 0;
+            if flush_held {
+                part = part.with(st.held_part);
+                st.held_part = Part::default();
+            }
+            return push(&self.buffer, stride, part, surface);
         }
-        if y1 <= y0 {
-            return false; // nothing actually changed
+        // The rectangles that were drawn, each by itself: a small change is
+        // a small copy, also where the screens' rows are the frame's
+        // columns and a band of rows would be the whole of it.
+        let mut pushed = false;
+        for (at, size) in region.iter() {
+            pushed |= push(&self.buffer, stride, part(at, size, frame), surface);
         }
-        let rows = &self.buffer[y0 as usize * width..y1 as usize * width];
-        surface.write_rows(y0, y1, rows);
-        true
+        pushed // false: nothing actually changed
     }
 
     /// What to show over live video right now -- the camera view's settings
@@ -1498,17 +1582,39 @@ impl<H: Host> Drop for Osd<H> {
     }
 }
 
-/// The rows a render touched, clamped to the frame; empty as (height, 0).
-fn band(region: Option<&PhysicalRegion>, height: u32) -> (u32, u32) {
-    let Some(region) = region else {
-        return (height, 0);
+/// A rectangle a render touched, clamped to the frame.
+fn part(at: PhysicalPosition, size: PhysicalSize, frame: Part) -> Part {
+    let edge = |from: i32, len: u32, end: u32| {
+        let from = i64::from(from);
+        let to = from + i64::from(len);
+        // Both lie in 0..=end, a u32, after the clamps.
+        (
+            from.clamp(0, i64::from(end)) as u32,
+            to.clamp(0, i64::from(end)) as u32,
+        )
     };
-    let size = region.bounding_box_size();
-    if size.width == 0 || size.height == 0 {
-        return (height, 0);
+    let (x0, x1) = edge(at.x, size.width, frame.x1);
+    let (y0, y1) = edge(at.y, size.height, frame.y1);
+    Part { x0, y0, x1, y1 }
+}
+
+/// `part` of the frame `buffer`, its rows `stride` apart, to the surface;
+/// false when there is nothing of it.
+fn push(buffer: &[Rgb565Pixel], stride: usize, part: Part, surface: &mut dyn Surface) -> bool {
+    if part.is_empty() {
+        return false;
     }
-    let y0 = region.bounding_box_origin().y.max(0) as u32;
-    (y0.min(height), (y0 + size.height).min(height))
+    let first = part.y0 as usize * stride + part.x0 as usize;
+    let end = (part.y1 as usize - 1) * stride + part.x1 as usize;
+    surface.write_rect(
+        part.x0,
+        part.y0,
+        part.x1 - part.x0,
+        part.y1 - part.y0,
+        &buffer[first..end],
+        stride,
+    );
+    true
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {

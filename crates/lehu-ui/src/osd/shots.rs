@@ -28,12 +28,23 @@ struct Frame {
 }
 
 impl Surface for Frame {
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        let s = (y0 * self.width) as usize;
-        for (i, p) in pixels.iter().enumerate() {
-            self.pixels[s + i] = p.0;
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    ) {
+        assert_eq!(stride, self.width as usize);
+        for row in 0..height as usize {
+            let to = (y as usize + row) * stride + x as usize;
+            let from = &pixels[row * stride..row * stride + width as usize];
+            for (d, p) in self.pixels[to..to + width as usize].iter_mut().zip(from) {
+                *d = p.0;
+            }
         }
-        let _ = y1;
     }
 }
 
@@ -47,7 +58,7 @@ impl Shot {
     fn new(host: TestHost) -> Self {
         let (w, h) = size();
         let mut s = Self {
-            osd: Osd::new(host, w, h).unwrap(),
+            osd: Osd::new(host, w, h, Rotate::None).unwrap(),
             frame: Frame {
                 pixels: vec![0; (w * h) as usize],
                 width: w,

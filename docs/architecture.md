@@ -89,11 +89,20 @@ scales them to the panel.
 ## Screens
 
 The screens are [Slint](https://slint.dev), rendered in software into an
-RGB565 overlay plane above the video. Only the rows that changed are
-written, so an unchanged screen costs nothing. While the phone or the
+RGB565 overlay plane above the video. Only the rectangles that changed
+are written, so an unchanged screen costs nothing. While the phone or the
 camera is in front, the overlay shows only the window it needs (the volume
 bar, the navigation card, the camera's settings column), as an opaque
 rectangle: RGB565 has no alpha.
+
+A panel mounted on its side, on a display that cannot turn the picture,
+is set in the image with `display.rotate` (90 or 270). The screens are
+then laid out for the panel as the user sees it (1600 × 600 on a
+600 × 1600 mode) and drawn turned straight into the plane's buffer, in the
+one pass and with no second buffer; the overlay's windows and the touch
+are turned the same way at the display and at the touch reader, so
+everything in between works in the screens' own frame. The map and the
+mouse pointer are not offered on turned screens yet.
 
 The glyphs are rendered at build time in four sizes of Open Sans, so the
 board needs no fonts; text from outside (phone and device names) is reduced

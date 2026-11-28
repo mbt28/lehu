@@ -66,19 +66,27 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
-/// The overlay plane as the screens' surface: changed rows go straight
+/// The overlay plane as the screens' surface: what changed goes straight
 /// into the plane's buffer, and after the tick the plane is shown over the
 /// whole panel (a no-op when it already is).
 struct Plane {
     display: Arc<Display>,
-    width: u32,
+    /// The screens' height, in their own frame.
     height: u32,
     written: bool,
 }
 
 impl Surface for Plane {
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        if y1 <= y0 {
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    ) {
+        if width == 0 || height == 0 {
             return;
         }
         // SAFETY: Rgb565Pixel is repr(transparent) over u16, so the pixels
@@ -87,11 +95,11 @@ impl Surface for Plane {
             unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 2) };
         if self
             .display
-            .ui_write_rect(0, y0, self.width, y1 - y0, bytes, self.width as usize * 2)
+            .ui_write_rect(x, y, width, height, bytes, stride * 2)
         {
             self.written = true;
         } else {
-            log::warn!("ui: rows {y0}..{y1} refused by the plane");
+            log::warn!("ui: {width}x{height} at {x},{y} refused by the plane");
         }
     }
 }
@@ -177,7 +185,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
 
     let display = match settings.display.video_path {
         VideoPath::Headless => None,
-        _ => match Display::open_any() {
+        _ => match Display::open_any().map(|d| d.rotated(settings.display.rotate)) {
             Ok(d) => {
                 log::info!(
                     "display {}x{}, ui {:?} on the overlay: {}",
@@ -234,6 +242,12 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
     let mut input_config = InputConfig::from_settings(&settings);
     // The pointer moves over the panel, and only where it can be shown.
     input_config.panel = (width, height);
+    // Screens turned on the panel: the touch follows them, as far as the
+    // display turned them.
+    let rotate = display
+        .as_ref()
+        .map_or(lehu_core::rotate::Rotate::None, |d| d.rotation());
+    input_config.rotate = rotate;
     let has_pointer = display.as_ref().is_some_and(|d| d.has_cursor_plane());
     input_config.mouse &= has_pointer;
     let mut camera_key = settings.camera.key;
@@ -286,12 +300,11 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         updater,
     );
     let mut screens = match &display {
-        Some(d) if d.has_ui() => match Osd::new(host, width, height) {
+        Some(d) if d.has_ui() => match Osd::new(host, width, height, rotate) {
             Ok(osd) => Some((
                 osd,
                 Plane {
                     display: Arc::clone(d),
-                    width,
                     height,
                     written: false,
                 },
