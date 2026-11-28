@@ -85,6 +85,9 @@ The screens can be rendered to images without a board:
 LEHU_SHOTS=/tmp/shots cargo test -p lehu-ui shots -- --ignored
 ```
 
+They are drawn for an 800 x 480 panel; `LEHU_SHOTS_SIZE=1600x600` draws
+them for another, such as a wide one.
+
 ## Lint and format
 
 Clippy and rustfmt are not part of Buildroot's toolchain; run them from a

@@ -108,6 +108,8 @@ pub struct Media {
 /// The album art's size on the Media page: its longest side, in pixels.
 /// The picture is decoded to it once, so the page never scales it.
 pub const ART_SIZE: u32 = 160;
+/// The same on a wide panel's Media page (`crate::art_size` picks).
+pub const ART_SIZE_WIDE: u32 = 300;
 
 /// The album art as the Media page shows it: RGB at its shown size
 /// (`ART_SIZE` on its longest side), made off the loop's thread and handed

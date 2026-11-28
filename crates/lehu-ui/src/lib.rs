@@ -23,7 +23,7 @@ pub(crate) mod test_host;
 pub mod text;
 
 pub use host::{
-    ART_SIZE, Art, AudioOutput, BtDevice, CameraLevel, CameraRequest, Destination, Host,
+    ART_SIZE, ART_SIZE_WIDE, Art, AudioOutput, BtDevice, CameraLevel, CameraRequest, Destination, Host,
     KnownDevice, MapRegion, MapSlot, MapVoice, Media, MediaKey, NavArrow, NavCard, Nearby, Power,
     Prompt, PromptKind, RegionState, RoutePreview, RouteStage, SystemNames, Update, UpdateOutcome,
     UpdateStage,
@@ -31,6 +31,43 @@ pub use host::{
 pub use input::Input;
 pub use keys::OsdKey;
 pub use osd::{Osd, Rect, Surface};
+
+/// A wide panel: 2.4 times as wide as it is tall or more, and tall enough
+/// for the screens laid out for one (1600 x 600, 1920 x 720). The screens
+/// then use the width -- Home's tiles in four columns, Settings' sections
+/// beside the one shown, the keyboard beside what it finds -- and keep a
+/// side panel `SIDE_PANEL` wide at the right for the navigation card and
+/// the map's bar. Every other panel has the screens as they always were.
+pub fn wide(width: u32, height: u32) -> bool {
+    height >= WIDE_MIN_HEIGHT && u64::from(width) * 5 >= u64::from(height) * 12
+}
+
+/// The least a wide panel is tall: its side panel's rows need this much.
+const WIDE_MIN_HEIGHT: u32 = 600;
+
+/// A wide panel's side panel, pixels across (the screens' `Screen.side`).
+pub const SIDE_PANEL: u32 = 440;
+
+/// The part of a `width` x `height` panel the map shows in, from its top
+/// left: beside the side panel on a wide one, else all of it (the map's
+/// bar then lies over its foot).
+pub fn map_area(width: u32, height: u32) -> (u32, u32) {
+    if wide(width, height) {
+        (width - SIDE_PANEL, height)
+    } else {
+        (width, height)
+    }
+}
+
+/// The album art's longest side on a `width` x `height` panel's Media
+/// page, in pixels: what it is decoded to.
+pub fn art_size(width: u32, height: u32) -> u32 {
+    if wide(width, height) {
+        ART_SIZE_WIDE
+    } else {
+        ART_SIZE
+    }
+}
 
 /// The pixel the screens are rendered in, as the plane takes it.
 pub use slint::platform::software_renderer::Rgb565Pixel;

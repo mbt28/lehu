@@ -308,6 +308,18 @@ impl<H: Host> State<H> {
                 slot.clear();
                 slot.push_str(ring.as_str());
             }
+            // A wide panel lists Settings' sections beside the one shown,
+            // and a tap there goes from one straight to another: Back
+            // then finds the ring on the one left, not the one first
+            // opened.
+            if self.wide
+                && Self::section_row(self.p_screen).is_some()
+                && let Some(row) = Self::section_row(screen)
+                && let Some(slot) = self.ring_memory.get_mut(SETTINGS as usize)
+            {
+                slot.clear();
+                slot.push_str(row);
+            }
             let returning = screen == self.p_screen || self.goes_back(self.p_screen, screen);
             self.ring_target = if modal || !returning {
                 None

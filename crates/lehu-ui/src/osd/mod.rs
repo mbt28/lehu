@@ -32,7 +32,7 @@ use crate::host::{AudioOutput, CameraRequest, Destination, Host, MapSlot, NavCar
 use crate::input::{Input, KEY_QUEUE, KeyEvent};
 use crate::{
     AppWindow, Bridge, BtRow, CameraPanel, CameraRow, DestRow, DeviceRow, MapBar, MapMenu,
-    NavCardBox, VolumeBar, platform, text,
+    NavCardBox, Screen, VolumeBar, platform, text,
 };
 
 mod audio;
@@ -295,6 +295,9 @@ struct State<H> {
     focus_seed: bool,
     p_screen: i32,
     p_modal: bool,
+    /// The panel is a wide one (`crate::wide`): the screens are laid out
+    /// for it.
+    wide: bool,
     /// The held Backspace was pressed in the editor.
     erase_edits: bool,
     /// The row with the ring went away while its screen stayed: next tick,
@@ -575,6 +578,7 @@ impl<H: Host> State<H> {
             last_key_ms: 0,
             key_used: false,
             focus_seed: false,
+            wide: false,
             p_screen: -1,
             p_modal: false,
             erase_edits: false,
@@ -739,6 +743,19 @@ impl<H: Host> State<H> {
     /// shown for them. Touch never shows it.
     fn keys_recent(&self) -> bool {
         self.key_used && self.now().saturating_sub(self.last_key_ms) < KEY_RECENT_MS
+    }
+
+    /// The row of Settings that opens `screen`, when it is one of its
+    /// sections.
+    fn section_row(screen: i32) -> Option<&'static str> {
+        match screen {
+            CONNECTION => Some("connection"),
+            AUDIO => Some("audio"),
+            VIDEO => Some("video"),
+            MAP_SETTINGS => Some("map"),
+            SYSTEM => Some("system"),
+            _ => None,
+        }
     }
 
     /// The screen Back goes to from `screen`; `None` at home.
@@ -1104,9 +1121,16 @@ impl<H: Host> Osd<H> {
         }
         let (ui, win) = platform::create(width, height)?;
         let actions: Actions = Rc::new(RefCell::new(VecDeque::with_capacity(ACTIONS)));
-        let st = State::new(host);
+        let mut st = State::new(host);
+        st.wide = crate::wide(width, height);
         wire(&ui, &actions);
         {
+            // The panel, before the first frame: the screens are drawn 1:1
+            // and lay themselves out for it.
+            let screen = ui.global::<Screen<'_>>();
+            screen.set_width(width as f32);
+            screen.set_height(height as f32);
+            screen.set_wide(st.wide);
             let bridge = ui.global::<Bridge<'_>>();
             bridge.set_editing(-1);
             bridge.set_camera_rows(ModelRc::from(st.cam_rows.clone()));
@@ -1372,8 +1396,10 @@ impl<H: Host> Osd<H> {
         let pending = st.volume_seen && st.host.volume_generation() != st.p_volume_gen;
         let bar_up = pending || (st.volume_bar && st.now() < st.volume_bar_until);
         // The map's menu, the bar's keys at its foot; else its bar, while
-        // the volume bar is not up.
-        if st.p_screen == MAP && st.map_menu && !bar_up {
+        // the volume bar is not up. On a wide panel the bar is the side
+        // panel beside the map, never off: the volume bar shows in it.
+        let bar_up_here = bar_up && !st.wide;
+        if st.p_screen == MAP && st.map_menu && !bar_up_here {
             let menu = self.ui.global::<MapMenu<'_>>();
             return Some(rect(
                 menu.get_x(),
@@ -1382,7 +1408,7 @@ impl<H: Host> Osd<H> {
                 menu.get_height(),
             ));
         }
-        if st.p_screen == MAP && !bar_up {
+        if st.p_screen == MAP && !bar_up_here {
             let bar = self.ui.global::<MapBar<'_>>();
             return Some(rect(
                 bar.get_x(),

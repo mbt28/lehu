@@ -16,13 +16,18 @@ use crate::test_host::{Call, TestHost};
 const W: u32 = 800;
 const H: u32 = 480;
 
+thread_local! {
+    /// How wide this test's panel is: `W`, or a wide one's (`wide_osd`).
+    static WIDTH: std::cell::Cell<u32> = const { std::cell::Cell::new(W) };
+}
+
 /// A surface that remembers the bands it was given.
 #[derive(Default)]
 struct Sink(Vec<(u32, u32)>);
 
 impl Surface for Sink {
     fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        assert_eq!(pixels.len(), (y1 - y0) as usize * W as usize);
+        assert_eq!(pixels.len(), (y1 - y0) as usize * WIDTH.get() as usize);
         self.0.push((y0, y1));
     }
 }
@@ -4048,4 +4053,323 @@ fn the_map_voice_steps_through_the_voices_on_the_card() {
     assert_eq!(prop!(osd, get_voice_label), "Not installed");
     pick_press(&mut osd, 18);
     assert_eq!(pick(&osd).0, 0);
+}
+
+// ── a wide panel ─────────────────────────────────────────────────────────
+
+/// The screens on a 1600 x 600 panel.
+fn wide_osd(host: TestHost) -> Osd<TestHost> {
+    WIDTH.set(1600);
+    let mut osd = Osd::new(host, 1600, 600).expect("the screens start");
+    tick(&mut osd);
+    osd
+}
+
+/// The ring's stops, the knob turned once round: from the back key, or
+/// Home's first tile, where the round has one.
+fn round(osd: &mut Osd<TestHost>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        press(osd, OsdKey::Next);
+        let at = ring(osd);
+        if seen.contains(&at) {
+            break;
+        }
+        seen.push(at);
+    }
+    let first = seen
+        .iter()
+        .position(|s| s == "back" || s == "resume" || s == "connect")
+        .unwrap_or(0);
+    seen.rotate_left(first);
+    seen
+}
+
+/// The knob turned until the ring is on `row`.
+fn turn_to(osd: &mut Osd<TestHost>, row: &str) {
+    for _ in 0..16 {
+        if ring(osd) == row {
+            return;
+        }
+        press(osd, OsdKey::Next);
+    }
+    panic!("no {row} for the ring, which is on {}", ring(osd));
+}
+
+#[test]
+fn a_panel_is_wide_from_twelve_by_five_and_six_hundred_tall() {
+    for (w, h, wide) in [
+        (800, 480, false),
+        (720, 480, false),
+        (1280, 720, false),
+        (1920, 1080, false),
+        // Wide enough, but not the height the side panel's rows need.
+        (1280, 480, false),
+        (1439, 600, false),
+        (1440, 600, true),
+        (1600, 600, true),
+        (1920, 720, true),
+    ] {
+        assert_eq!(crate::wide(w, h), wide, "{w}x{h}");
+    }
+    assert_eq!(crate::map_area(800, 480), (800, 480));
+    assert_eq!(crate::map_area(1600, 600), (1160, 600));
+    assert_eq!(crate::art_size(800, 480), crate::ART_SIZE);
+    assert_eq!(crate::art_size(1600, 600), crate::ART_SIZE_WIDE);
+    // A panel that is not wide has the screens as they always were.
+    let osd = osd(TestHost::new());
+    assert!(!osd.ui.global::<Screen<'_>>().get_wide());
+    let mut osd = wide_osd(TestHost::new());
+    assert!(osd.ui.global::<Screen<'_>>().get_wide());
+    // The whole frame is the panel's.
+    let mut sink = Sink::default();
+    osd.invalidate();
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(sink.0, [(0, 600)]);
+}
+
+#[test]
+fn the_wide_home_walks_its_tiles_as_they_are_read() {
+    let mut osd = wide_osd(TestHost::new());
+    // No phone: Connect at the left, Map large beside it, Phones over
+    // Settings at the right.
+    assert_eq!(round(&mut osd), ["connect", "map", "phones", "settings"]);
+    osd.host_mut().map_offered = false;
+    tick(&mut osd);
+    goto(&mut osd, SETTINGS);
+    goto(&mut osd, HOME);
+    assert_eq!(round(&mut osd), ["connect", "phones", "settings"]);
+    osd.host_mut().map_offered = true;
+    // A session, and something playing: the phone, what plays across the
+    // top, then Map, Phones and Settings under it.
+    {
+        let host = osd.host_mut();
+        host.status = "CarPlay: Alex's iPhone".into();
+        host.backgrounded = true;
+    }
+    playing(&mut osd);
+    goto(&mut osd, SETTINGS);
+    goto(&mut osd, HOME);
+    assert_eq!(
+        round(&mut osd),
+        ["resume", "media", "map", "phones", "settings"]
+    );
+    // The tiles open what they did: what plays, with the position on the
+    // tile already.
+    assert_ne!(prop!(osd, get_media_elapsed), "");
+    turn_to(&mut osd, "media");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), MEDIA);
+    assert_eq!(round(&mut osd), ["back", "prev", "play", "next"]);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (HOME, "media".into()));
+}
+
+#[test]
+fn wide_settings_lists_its_sections_beside_the_one_shown() {
+    let mut osd = wide_osd(with_outputs());
+    goto(&mut osd, SETTINGS);
+    // The list is Settings' own screen: the ring walks the sections.
+    assert_eq!(
+        round(&mut osd),
+        ["back", "connection", "audio", "video", "map", "system"]
+    );
+    turn_to(&mut osd, "audio");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!((screen(&osd), ring(&osd)), (AUDIO, "back".into()));
+    // Beside a section the list is for touch: the ring walks the
+    // section's rows only, two by two as they are read.
+    assert_eq!(
+        round(&mut osd),
+        [
+            "back",
+            "volume",
+            "music",
+            "navigation",
+            "alerts",
+            "calls",
+            "buffer",
+            "output"
+        ]
+    );
+    // A row is picked as on any panel.
+    turn_to(&mut osd, "volume");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(pick(&osd).0, 4);
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(pick(&osd).0, 0);
+    // Back: the list, the ring on the section left.
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "audio".into()));
+    // A tap on another section beside the one shown goes straight to it,
+    // and Back then finds the ring on that one.
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), AUDIO);
+    goto(&mut osd, VIDEO);
+    assert_eq!(round(&mut osd), ["back", "night", "fps"]);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "video".into()));
+    // From one section to another, the knob starts on the back key and
+    // reaches the rows in turn.
+    goto(&mut osd, AUDIO);
+    goto(&mut osd, SYSTEM);
+    assert_eq!(ring(&osd), "back");
+    let stops = round(&mut osd);
+    assert_eq!(stops.first().map(String::as_str), Some("back"));
+    assert!(stops.iter().any(|s| s == "power"), "{stops:?}");
+    turn_to(&mut osd, "power");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!((screen(&osd), pick(&osd).0), (SYSTEM, 3));
+    press(&mut osd, OsdKey::Back);
+    // The pages under a section are whole pages, and go back to it.
+    goto(&mut osd, CONNECTION);
+    assert_eq!(round(&mut osd), ["back", "phones", "wireless"]);
+    turn_to(&mut osd, "wireless");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), WIRELESS);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (CONNECTION, "wireless".into()));
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "connection".into()));
+}
+
+#[test]
+fn on_a_narrow_panel_a_section_left_for_another_keeps_the_row_that_opened_it() {
+    // Only a wide panel has the list to tap beside a section.
+    let mut osd = osd(TestHost::new());
+    goto(&mut osd, SETTINGS);
+    turn_to(&mut osd, "audio");
+    press(&mut osd, OsdKey::Ok);
+    goto(&mut osd, VIDEO);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "audio".into()));
+}
+
+#[test]
+fn the_wide_map_has_its_bar_as_the_side_panel() {
+    let mut osd = wide_osd(with_names());
+    goto(&mut osd, MAP);
+    // The window over the map: the side panel, where the map's part of
+    // the panel ends.
+    let side = (1160, 0, 440, 600);
+    assert_eq!(window(&osd), side);
+    assert_eq!(crate::map_area(1600, 600).0, side.0);
+    assert_eq!(crate::SIDE_PANEL, side.2);
+    // Guiding, it is as it was: the turn has its room already.
+    osd.host_mut().map_on_route = true;
+    osd.host_mut().map_away = true;
+    osd.host_mut().map_guide = Some(our_card(
+        crate::host::NavArrow::Right,
+        crate::host::NavArrow::Left,
+    ));
+    tick(&mut osd);
+    assert!(br(&osd).get_map_guiding());
+    assert_eq!(window(&osd), side);
+    // The menu opens in it, its seven rows over the keys.
+    press(&mut osd, OsdKey::Ok);
+    assert!(br(&osd).get_map_menu_open());
+    assert_eq!(window(&osd), side);
+    let menu = osd.ui.global::<MapMenu<'_>>();
+    let bar = osd.ui.global::<MapBar<'_>>();
+    assert_eq!(menu.get_rows(), 7);
+    assert!(menu.get_row_h() >= 50.0, "a finger's height");
+    let rows = 7.0 * menu.get_row_h() + 6.0 * menu.get_spacing() + 2.0 * bar.get_pad();
+    assert!(rows <= bar.get_keys_y(), "{rows} over the keys");
+    assert_eq!(
+        round(&mut osd),
+        [
+            "menu-stop",
+            "menu-goto",
+            "menu-home",
+            "menu-work",
+            "menu-route",
+            "menu-voice",
+            "menu-me"
+        ]
+    );
+    press(&mut osd, OsdKey::Back);
+    assert!(!br(&osd).get_map_menu_open());
+    // The volume bar shows inside the panel: the window stays, and the
+    // map beside it is never left without its side.
+    osd.host_mut().volume_gen += 1;
+    assert_eq!(window(&osd), side);
+    osd.tick(true, &mut Sink::default());
+    assert!(br(&osd).get_volume_bar());
+    let bar = osd.ui.global::<VolumeBar<'_>>();
+    assert!(bar.get_x() >= 1160.0 && bar.get_x() + bar.get_width() <= 1600.0);
+    assert!(bar.get_y() + bar.get_height() <= 600.0);
+    assert_eq!(window(&osd), side);
+}
+
+#[test]
+fn the_wide_card_is_a_side_panel_and_the_band_over_the_camera() {
+    let mut osd = wide_osd(with_camera());
+    guiding(&mut osd);
+    tick(&mut osd);
+    assert!(card(&osd));
+    // On the screens: the side panel, full height.
+    let card_box = |osd: &Osd<TestHost>| {
+        let b = osd.ui.global::<NavCardBox<'_>>();
+        (b.get_x(), b.get_y(), b.get_width(), b.get_height())
+    };
+    assert_eq!(card_box(&osd), (1160.0, 0.0, 440.0, 600.0));
+    // Over the camera's picture: the band, as on any panel, after the
+    // column.
+    goto(&mut osd, VIDEO);
+    goto(&mut osd, CAMERA);
+    let over = |osd: &mut Osd<TestHost>| osd.tick(true, &mut Sink::default());
+    over(&mut osd);
+    assert_eq!(osd.over_video().map(|r| r.x), Some(1600 - 180));
+    advance(&mut osd, CAMERA_PANEL_MS);
+    over(&mut osd);
+    assert!(card(&osd));
+    assert_eq!(
+        osd.over_video(),
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 88
+        })
+    );
+    // The volume bar: over the middle of the pages' bar, where only words
+    // are under it; left of the card while that has the side.
+    let mut osd = wide_osd(TestHost::new());
+    osd.host_mut().volume_gen += 1;
+    let bar = Rect {
+        x: 560,
+        y: 0,
+        width: 480,
+        height: 64,
+    };
+    assert_eq!(osd.over_video(), Some(bar));
+    guiding(&mut osd);
+    tick(&mut osd);
+    assert!(card(&osd));
+    assert_eq!(osd.over_video(), Some(Rect { x: 340, ..bar }));
+}
+
+#[test]
+fn wide_go_to_types_beside_what_it_finds() {
+    use crate::host::RouteStage;
+    let mut osd = wide_osd(with_names());
+    goto(&mut osd, MAP);
+    goto(&mut osd, DEST);
+    // Nothing recent: the keyboard, which is the remote's as on any
+    // panel -- the arrows move its ring, never a row's.
+    assert!(br(&osd).get_dest_typing());
+    press(&mut osd, OsdKey::Right);
+    assert_eq!(osk_pos(&osd), (1, 0));
+    assert_eq!(ring(&osd), "");
+    for c in "gar".chars() {
+        typed(&mut osd, c);
+    }
+    assert_eq!(prop!(osd, get_dest_query), "gar");
+    // Every match is listed beside the keyboard, a tap away: the third
+    // too, which a narrow panel shows only in the list.
+    assert_eq!(dest_rows(&osd, false).len(), 3);
+    osd.host_mut().map_stages = [RouteStage::Finding, RouteStage::Found].into();
+    br(&osd).invoke_dest_pick(2);
+    tick(&mut osd);
+    assert!(osd.host().has(&Call::MapGo(2)));
 }

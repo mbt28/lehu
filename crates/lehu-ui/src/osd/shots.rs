@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mehmet Tekbas
 //! Every screen drawn into a PPM file, to look at rather than to assert:
-//! `LEHU_SHOTS=<dir> cargo test -p lehu-ui shots -- --ignored`.
+//! `LEHU_SHOTS=<dir> cargo test -p lehu-ui shots -- --ignored`, for an
+//! 800 x 480 panel, or the one `LEHU_SHOTS_SIZE` names (`1600x600`).
 
 use super::*;
 use crate::host::{
@@ -10,16 +11,27 @@ use crate::host::{
 use crate::keys::OsdKey;
 use crate::test_host::TestHost;
 
-const W: u32 = 800;
-const H: u32 = 480;
+/// The panel the shots are of, pixels.
+fn size() -> (u32, u32) {
+    std::env::var("LEHU_SHOTS_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((800, 480))
+}
 
-struct Frame(Vec<u16>);
+struct Frame {
+    pixels: Vec<u16>,
+    width: u32,
+}
 
 impl Surface for Frame {
     fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        let s = (y0 * W) as usize;
+        let s = (y0 * self.width) as usize;
         for (i, p) in pixels.iter().enumerate() {
-            self.0[s + i] = p.0;
+            self.pixels[s + i] = p.0;
         }
         let _ = y1;
     }
@@ -33,9 +45,13 @@ struct Shot {
 
 impl Shot {
     fn new(host: TestHost) -> Self {
+        let (w, h) = size();
         let mut s = Self {
-            osd: Osd::new(host, W, H).unwrap(),
-            frame: Frame(vec![0; (W * H) as usize]),
+            osd: Osd::new(host, w, h).unwrap(),
+            frame: Frame {
+                pixels: vec![0; (w * h) as usize],
+                width: w,
+            },
             dir: std::env::var("LEHU_SHOTS").unwrap().into(),
         };
         s.tick();
@@ -69,8 +85,9 @@ impl Shot {
     }
     fn save(&mut self, name: &str) {
         self.tick();
-        let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
-        for &p in &self.frame.0 {
+        let (w, h) = size();
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for &p in &self.frame.pixels {
             let r = ((p >> 11) & 0x1f) as u8;
             let g = ((p >> 5) & 0x3f) as u8;
             let b = (p & 0x1f) as u8;
@@ -105,13 +122,15 @@ fn phone_host() -> TestHost {
         playing: true,
     };
     h.media_gen += 1;
+    // The art at the size the program decodes it to for this panel.
+    let side = crate::art_size(size().0, size().1);
     let mut rgb = Vec::new();
-    for y in 0..160u32 {
-        for x in 0..160u32 {
-            rgb.extend([(x * 255 / 160) as u8, 60, (y * 255 / 160) as u8]);
+    for y in 0..side {
+        for x in 0..side {
+            rgb.extend([(x * 255 / side) as u8, 60, (y * 255 / side) as u8]);
         }
     }
-    h.art = Some(crate::host::Art::from_rgb(160, 160, &rgb));
+    h.art = Some(crate::host::Art::from_rgb(side, side, &rgb));
     let phone = |id: &str, name: &str, detail: &str, active, nearby| KnownDevice {
         id: id.into(),
         name: name.into(),
@@ -875,4 +894,31 @@ fn shots() {
     s.osd.host_mut().map_note = "Map damaged: copy Hungary again".into();
     s.tick();
     s.save("113-map-damaged");
+
+    // ── the volume bar over the map's bar and over the pages; the
+    // keyboard beside the navigation card ──
+    let mut s = Shot::new(base_host());
+    routed(s.osd.host_mut());
+    s.goto(MAP);
+    s.osd.host_mut().volume_gen += 1;
+    s.tick();
+    s.save("114-map-volume-bar");
+    let mut s = Shot::new(phone_host());
+    guide(s.osd.host_mut(), NavArrow::Left, "Turn left");
+    s.goto(VIDEO);
+    s.osd.host_mut().volume_gen += 1;
+    s.tick();
+    s.save("115-video-nav-volume-bar");
+    let mut s = Shot::new(phone_host());
+    names(s.osd.host_mut());
+    guide(s.osd.host_mut(), NavArrow::Left, "Turn left");
+    s.goto(MAP);
+    s.goto(DEST);
+    s.bridge().invoke_dest_type();
+    s.tick();
+    for c in "kirch".chars() {
+        s.bridge().invoke_osk_key(c.to_string().into());
+        s.tick();
+    }
+    s.save("116-go-to-typed-nav");
 }
