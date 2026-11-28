@@ -283,9 +283,9 @@ impl Driver {
         // and given back): the driver asks only when a decoder gave up.
         android.keyframe_by_focus = true;
         // The album art at the size this panel's Media page shows it.
-        let art_size = display
-            .as_ref()
-            .map_or(lehu_ui::ART_SIZE, |d| lehu_ui::art_size(d.width(), d.height()));
+        let art_size = display.as_ref().map_or(lehu_ui::ART_SIZE, |d| {
+            lehu_ui::art_size(d.width(), d.height())
+        });
         let art = crate::art::ArtDecoder::new(Arc::clone(&wake), art_size);
         Self {
             ports: Ports::new(Arc::clone(&wake), video, recycle),
