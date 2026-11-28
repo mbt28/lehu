@@ -396,6 +396,9 @@ struct State {
     /// tiles as the engine decodes them), told to the plane when it has
     /// `COLOR_RANGE`; the phone's video and the camera are limited range.
     canvas_full_range: bool,
+    /// The part of the panel a canvas is shown in, from the top left:
+    /// all of it, or less where the screens keep a side for themselves.
+    canvas_area: (u32, u32),
     /// Black buffer for the video plane. Some drivers refuse to enable the
     /// CRTC with no primary plane, so a UI-only modeset (the home screen
     /// before any video) may need the primary enabled with something. Freed
@@ -876,6 +879,7 @@ impl Display {
                 cache: FbCache::with_capacity(CACHE_CAPACITY),
                 video_held: false,
                 canvas_full_range: false,
+                canvas_area: (width, height),
                 placeholder: None,
                 placeholder_live: 0,
                 sprite_on: false,
@@ -1264,6 +1268,23 @@ impl Display {
     /// (false); nothing happens without `has_color_range`.
     pub fn set_canvas_full_range(&self, full: bool) {
         self.lock().canvas_full_range = full;
+    }
+
+    /// The part of the panel canvases are shown in, from its top left:
+    /// the whole panel unless `set_canvas_area` said less.
+    pub fn canvas_area(&self) -> (u32, u32) {
+        self.lock().canvas_area
+    }
+
+    /// Canvases are shown in the panel's top left `width` x `height`
+    /// pixels (no more than the panel) from the next one on: on a wide
+    /// panel the map beside the screens' side panel, which covers the
+    /// rest. What shows a canvas takes its size from `canvas_area`.
+    pub fn set_canvas_area(&self, width: u32, height: u32) {
+        self.lock().canvas_area = (
+            width.clamp(1, self.width.max(1)),
+            height.clamp(1, self.height.max(1)),
+        );
     }
 
     /// While held, `show_video` returns `Busy` without touching the plane.
@@ -1853,8 +1874,9 @@ impl Display {
         }
     }
 
-    /// Show the panel-sized window of `canvas` whose top left is (`x`,
-    /// `y`), 1:1, on the video plane. Like `show_camera`: the decoder's
+    /// Show the window of `canvas` whose top left is (`x`, `y`) and whose
+    /// size is the panel's (`canvas_area`'s, when less was set), 1:1, on
+    /// the video plane. Like `show_camera`: the decoder's
     /// frames wait while `hold_video` holds them, a pending flip gives
     /// `Busy`, and the canvas stays on scanout until a later picture
     /// replaces it (keep the last three shown alive). The sprite plane
@@ -1874,14 +1896,15 @@ impl Display {
         y: u32,
         sprite: Option<Sprite<'_>>,
     ) -> Show {
-        let src = [x << 16, y << 16, self.width << 16, self.height << 16];
+        let (w, h) = self.canvas_area();
+        let src = [x << 16, y << 16, w << 16, h << 16];
         self.show_canvas_src(canvas, src, sprite)
     }
 
     /// As `show_canvas_with`, the part of `canvas` at `src` (x, y, width,
-    /// height, in 1/65536 pixels) scaled to the panel by the display's
-    /// scaler: a picture enlarged or shrunk smoothly, as when the map
-    /// changes zoom.
+    /// height, in 1/65536 pixels) scaled to the panel (`canvas_area`) by
+    /// the display's scaler: a picture enlarged or shrunk smoothly, as
+    /// when the map changes zoom.
     pub fn show_canvas_scaled(
         &self,
         canvas: &Canvas,
@@ -1932,6 +1955,7 @@ impl Display {
         let p = &self.video_props;
         let plane = self.video_plane;
         let full_range = st.canvas_full_range;
+        let area = st.canvas_area;
         let req = &mut st.request;
         req.add(plane, p.fb, u64::from(u32::from(canvas.dumb.fb)));
         req.add(plane, p.crtc, u64::from(self.crtc));
@@ -1941,8 +1965,8 @@ impl Display {
         req.add(plane, p.src_h, h);
         req.add(plane, p.crtc_x, 0);
         req.add(plane, p.crtc_y, 0);
-        req.add(plane, p.crtc_w, u64::from(self.width));
-        req.add(plane, p.crtc_h, u64::from(self.height));
+        req.add(plane, p.crtc_w, u64::from(area.0));
+        req.add(plane, p.crtc_h, u64::from(area.1));
         if let Some((id, limited, full)) = p.color_range {
             req.add(plane, id, if full_range { full } else { limited });
         }
@@ -2017,6 +2041,7 @@ impl Display {
         };
         let mut head = String::new();
         head += &format!("panel {} {}\n", self.width, self.height);
+        head += &format!("area {} {}\n", st.canvas_area.0, st.canvas_area.1);
         head += &format!(
             "canvas {} {} {} {} {:?} {}\n",
             canvas.width,

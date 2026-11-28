@@ -52,8 +52,15 @@ def main():
         pic = Image.frombytes("RGB", (cw, ch), raw[: ch * pitch].tobytes(), "raw", "BGRX", pitch)
     sx, sy, sw, sh = (int(v) / 65536 for v in head["src"])
     pic = pic.crop((round(sx), round(sy), round(sx + sw), round(sy + sh)))
-    if pic.size != (pw, ph):
-        pic = pic.resize((pw, ph), Image.BILINEAR)
+    # The canvas fills the panel, or its top left part beside the screens'
+    # side panel on a wide one.
+    aw, ah = (int(v) for v in head.get("area", (pw, ph)))
+    if pic.size != (aw, ah):
+        pic = pic.resize((aw, ah), Image.BILINEAR)
+    if (aw, ah) != (pw, ph):
+        whole = Image.new("RGB", (pw, ph))
+        whole.paste(pic, (0, 0))
+        pic = whole
     pic = pic.convert("RGBA")
     if "sprite" in head:
         f = head["sprite"]

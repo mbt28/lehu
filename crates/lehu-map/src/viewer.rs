@@ -180,7 +180,9 @@ impl Viewer {
         view: View,
         marker_plane: MarkerPlane,
     ) -> Result<Self, String> {
-        let panel = (display.width(), display.height());
+        // The panel, or the part of a wide one the map has beside the
+        // screens' side panel: everything here is worked out for that.
+        let panel = display.canvas_area();
         // Enough whole tiles that the panel fits at any offset, and a tile
         // to spare each way: 1280 x 768 for 800 x 480.
         let cols = panel.0.div_ceil(TILE as u32) + 1;
