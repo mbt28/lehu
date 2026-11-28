@@ -51,6 +51,9 @@ const THEN_HINT_M: u32 = 300;
 /// much at its left, top, right and bottom: some room round it, and at the
 /// foot the map's bar while it shows the route (84 px, MapBar.height).
 const MAP_PREVIEW_INSET: [u32; 4] = [32, 32, 32, 84 + 24];
+/// On a wide panel the bar is a panel at the map's side, not on it: the
+/// room round the route only.
+const MAP_PREVIEW_INSET_WIDE: [u32; 4] = [32, 32, 32, 32];
 
 /// Map > Go to offers this many destinations, and remembers this many.
 const MAP_RESULTS: usize = 20;
@@ -335,6 +338,11 @@ impl AppHost {
         let camera_present = display.as_ref().is_some_and(|d| d.has_video())
             && lehu_camera::present(&settings.camera.device);
         let map_display = display.clone();
+        // On a wide panel the map has what the screens' side panel leaves.
+        if let Some(d) = &map_display {
+            let (w, h) = lehu_ui::map_area(d.width(), d.height());
+            d.set_canvas_area(w, h);
+        }
         let pointer_shown = false;
         let camera = display.map(Camera::new);
         Self {
@@ -1617,8 +1625,12 @@ impl AppHost {
         let view = match (&self.map_set, &self.map_display) {
             (Some(set), Some(display)) => View::fitting(
                 &line,
-                (display.width(), display.height()),
-                MAP_PREVIEW_INSET,
+                display.canvas_area(),
+                if lehu_ui::wide(display.width(), display.height()) {
+                    MAP_PREVIEW_INSET_WIDE
+                } else {
+                    MAP_PREVIEW_INSET
+                },
                 set.min_zoom,
                 set.top_zoom(),
             )

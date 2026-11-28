@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mehmet Tekbas
 //! The album art, decoded off the loop: the session's compressed art goes
 //! to a thread of its own, which decodes it to the Media page's size
-//! (`lehu_ui::ART_SIZE`) and hands the picture back with a wake. A newer
+//! (`lehu_ui::art_size`) and hands the picture back with a wake. A newer
 //! art makes an older one not yet out moot; the thread starts with the
 //! first art and then waits on a condvar for as long as the program runs.
 //!
@@ -12,7 +12,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 
 use lehu_core::poll::Wake;
-use lehu_ui::{ART_SIZE, Art};
+use lehu_ui::Art;
 
 /// What a transparent picture is laid on: the screens' background.
 const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x18];
@@ -28,6 +28,8 @@ struct Inner {
     slot: Mutex<Slot>,
     work: Condvar,
     wake: Arc<Wake>,
+    /// The longest side the art is decoded to, in pixels.
+    size: u32,
 }
 
 #[derive(Default)]
@@ -41,12 +43,15 @@ struct Slot {
 }
 
 impl ArtDecoder {
-    pub fn new(wake: Arc<Wake>) -> Self {
+    /// `size`: the longest side the art is decoded to, in pixels (what the
+    /// Media page shows it at).
+    pub fn new(wake: Arc<Wake>, size: u32) -> Self {
         Self {
             inner: Arc::new(Inner {
                 slot: Mutex::new(Slot::default()),
                 work: Condvar::new(),
                 wake,
+                size,
             }),
             started: false,
             none: true,
@@ -110,7 +115,7 @@ fn run(inner: &Inner) {
             }
         };
         let started = lehu_core::clock::now_ms();
-        let art = match lehu_image::decode(&data, ART_SIZE, BACKGROUND) {
+        let art = match lehu_image::decode(&data, inner.size, BACKGROUND) {
             Ok(p) => {
                 log::debug!(
                     "art: {} bytes to {}x{} in {} ms",
@@ -142,6 +147,7 @@ fn run(inner: &Inner) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lehu_ui::ART_SIZE;
 
     fn wait_for(d: &ArtDecoder) -> Art {
         for _ in 0..500 {
@@ -189,7 +195,7 @@ mod tests {
 
     #[test]
     fn art_is_decoded_off_the_loop_to_its_size_and_none_is_at_once() {
-        let mut d = ArtDecoder::new(Arc::new(Wake::new().unwrap()));
+        let mut d = ArtDecoder::new(Arc::new(Wake::new().unwrap()), ART_SIZE);
         assert!(d.take().is_none());
         d.submit(Vec::new());
         assert!(d.take().is_none(), "none already: nothing to tell");
