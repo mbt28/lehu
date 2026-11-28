@@ -50,6 +50,26 @@ not, the card shows the map's next turn instead, also with the map closed.
 Every change applies at once. Destructive actions (forget a phone, reboot,
 power off) ask first and open on Cancel.
 
+## Wide panels
+
+On a panel at least 2.4 times as wide as it is tall (and 600 pixels tall
+or more, such as 1600 x 600) the same screens use the width:
+
+- **Home**: the phone's tile at the left, full height. While something
+  plays, Now playing lies across the top with its album art, and Map,
+  Linked Phones and Settings under it; otherwise Map is the large tile in
+  the middle.
+- **The navigation card** is a panel at the right, full height, rather
+  than a band at the top; over the camera it stays the band.
+- **Settings**: the sections stay listed at the left, the one open marked,
+  and its rows beside them. A tap on another section goes straight to it;
+  with the knob, Back returns to the list.
+- **Map**: the next turn, the speed, the arrival and the keys are a panel
+  at the right, and the map has the rest of the panel.
+- **Go to**: the keyboard at the left, the matches listed beside it.
+
+Every other panel has the screens as described here.
+
 ## Phones
 
 Every link listens at the same time: wired and wireless CarPlay, wired and
