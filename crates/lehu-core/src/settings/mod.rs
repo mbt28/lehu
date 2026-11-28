@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
+pub use crate::rotate::Rotate;
+
 // ── Schema ────────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -128,6 +130,9 @@ pub struct Display {
     pub fps: u32,
     pub video_path: VideoPath,
     pub codec: VideoCodec,
+    /// The screens turned in the panel's frame, for a panel mounted on
+    /// its side: 0, 90 or 270 degrees clockwise. The image's to set.
+    pub rotate: Rotate,
     pub night_mode: NightMode,
     pub left_hand_drive: bool,
 }
@@ -442,6 +447,7 @@ impl Default for Display {
             fps: 60,
             video_path: VideoPath::Auto,
             codec: VideoCodec::Auto,
+            rotate: Rotate::None,
             night_mode: NightMode::Auto,
             left_hand_drive: true,
         }
@@ -1127,6 +1133,16 @@ mod tests {
             assert_eq!(s.display.codec, codec);
         }
         assert!(toml::from_str::<Settings>("[display]\ncodec = \"vp9\"").is_err());
+    }
+
+    #[test]
+    fn the_rotations() {
+        for (degrees, rotate) in [(0, Rotate::None), (90, Rotate::Right), (270, Rotate::Left)] {
+            let s: Settings = toml::from_str(&format!("[display]\nrotate = {degrees}")).unwrap();
+            assert_eq!(s.display.rotate, rotate);
+        }
+        assert!(toml::from_str::<Settings>("[display]\nrotate = 180").is_err());
+        assert!(toml::from_str::<Settings>("[display]\nrotate = \"left\"").is_err());
     }
 
     #[test]

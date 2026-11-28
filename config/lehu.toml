@@ -19,6 +19,14 @@ video-path = "auto"
 # first and H.265 after it when both decode. A forced codec the hardware
 # cannot decode is refused at start with a warning and auto used instead.
 codec = "auto"
+# The screens turned in the panel's frame, for a panel mounted on its side
+# whose display cannot turn the picture: 0, 90 or 270. A 600 x 1600 panel
+# is then 1600 x 600 to the screens, the touch and the phone. With the
+# screens W x H, their pixel (X, Y) is at (H - 1 - Y, X) of the panel's
+# buffer for 90, and at (Y, W - 1 - X) for 270, the opposite turn. Set by
+# the image, not on the screens. Turned, there is no map and no mouse
+# pointer yet.
+rotate = 0
 # day, night, or auto. Auto follows the sun where the head unit is (the
 # map's position: a drive, map.fake-position, else where the map was left)
 # once the clock is set: night from about ten minutes after sunset (the
