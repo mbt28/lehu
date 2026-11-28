@@ -5,6 +5,8 @@
 //! or to the phone. Pure: events come in as values, frames go out through
 //! the sink.
 
+use lehu_core::rotate::Rotate;
+
 use crate::evdev::{self, RawEvent};
 use crate::{Contact, MAX_SLOTS, Phase, Route, Sink, TOUCH_SCALE};
 
@@ -29,7 +31,8 @@ impl Axis {
     }
 }
 
-/// From device axes to the panel, for a panel mounted another way round.
+/// From device axes to the panel, for a panel mounted another way round,
+/// and from the panel to the screens where they are turned on it.
 #[derive(Clone, Copy, Debug)]
 pub struct Calibration {
     x: Axis,
@@ -37,6 +40,7 @@ pub struct Calibration {
     swap_xy: bool,
     invert_x: bool,
     invert_y: bool,
+    rotate: Rotate,
 }
 
 impl Calibration {
@@ -53,7 +57,17 @@ impl Calibration {
             swap_xy,
             invert_x,
             invert_y,
+            rotate: Rotate::None,
         }
+    }
+
+    /// For screens turned in the panel's frame (`display.rotate`): a
+    /// touch, found on the panel as before, is given where the screens
+    /// drew what is under it.
+    #[must_use]
+    pub fn turned(mut self, rotate: Rotate) -> Self {
+        self.rotate = rotate;
+        self
     }
 
     pub fn map(&self, x: i32, y: i32) -> (u16, u16) {
@@ -67,7 +81,7 @@ impl Calibration {
         if self.invert_y {
             ny = TOUCH_SCALE - ny;
         }
-        (nx, ny)
+        self.rotate.touch(nx, ny, TOUCH_SCALE)
     }
 }
 
@@ -489,6 +503,55 @@ mod tests {
         assert_eq!(cal.map(5000, -50), (10_000, 10_000));
         let plain = Calibration::new((0, 0), (0, 0), false, false, true); // degenerate range
         assert_eq!(plain.map(0, 0), (0, 10_000));
+    }
+
+    #[test]
+    fn a_touch_on_a_panel_with_turned_screens() {
+        // A 600 x 1600 panel, the screens 1600 x 600 on it.
+        let cal = Calibration::new((0, 599), (0, 1599), false, false, false);
+        let right = cal.turned(Rotate::Right);
+        let left = cal.turned(Rotate::Left);
+        // Not turned: the panel's corners are the screens'.
+        assert_eq!(cal.map(0, 0), (0, 0));
+        assert_eq!(cal.map(599, 1599), (10_000, 10_000));
+        // Clockwise the screens' top left is the panel's top right, their
+        // top right its bottom right.
+        assert_eq!(right.map(599, 0), (0, 0));
+        assert_eq!(right.map(599, 1599), (10_000, 0));
+        assert_eq!(right.map(0, 0), (0, 10_000));
+        assert_eq!(right.map(0, 1599), (10_000, 10_000));
+        // The other way their top left is its bottom left, their top
+        // right its top left.
+        assert_eq!(left.map(0, 1599), (0, 0));
+        assert_eq!(left.map(0, 0), (10_000, 0));
+        assert_eq!(left.map(599, 1599), (0, 10_000));
+        assert_eq!(left.map(599, 0), (10_000, 10_000));
+        // A quarter down the panel's long side is a quarter along the
+        // screens' width.
+        assert_eq!(right.map(599, 400).0, 2501);
+        assert_eq!(left.map(0, 400).0, 10_000 - 2501);
+        // The touch's own settings first, then the turn: a controller
+        // that counts x from the right, put right, turns as any other.
+        let mirrored = Calibration::new((0, 599), (0, 1599), false, true, false);
+        assert_eq!(mirrored.turned(Rotate::Right).map(0, 0), (0, 0));
+        // And through the device: a finger down at the panel's top right.
+        let mut t = Touch::new(right, true, 10, Route::Screens);
+        let mut s = Rec::new(true);
+        feed(
+            &mut t,
+            &mut s,
+            &[
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, 1),
+                (EV_ABS, ABS_MT_POSITION_X, 599),
+                (EV_ABS, ABS_MT_POSITION_Y, 0),
+                syn(),
+            ],
+        );
+        assert_eq!(
+            s.take(),
+            vec![Out::Touch(Route::Screens, vec![c(0, 0, 0, Phase::Down)])]
+        );
     }
 
     #[test]

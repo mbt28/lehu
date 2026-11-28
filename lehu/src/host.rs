@@ -339,7 +339,9 @@ impl AppHost {
             && lehu_camera::present(&settings.camera.device);
         let map_display = display.clone();
         // On a wide panel the map has what the screens' side panel leaves.
-        if let Some(d) = &map_display {
+        if let Some(d) = &map_display
+            && d.has_map()
+        {
             let (w, h) = lehu_ui::map_area(d.width(), d.height());
             d.set_canvas_area(w, h);
         }
@@ -755,8 +757,9 @@ impl AppHost {
             self.map_note = "No display for the map".into();
             return false;
         };
-        if !display.has_video() {
-            // One plane, and the screens have it.
+        if !display.has_map() {
+            // One plane, and the screens have it; or the screens are
+            // turned on the panel, and the map is not yet.
             self.map_note = "This display cannot show the map".into();
             return false;
         }
@@ -2078,7 +2081,7 @@ impl Host for AppHost {
     }
 
     fn map_offered(&self) -> bool {
-        self.map_display.as_ref().is_none_or(|d| d.has_video())
+        self.map_display.as_ref().is_none_or(|d| d.has_map())
     }
 
     fn map_cursor_available(&self) -> bool {

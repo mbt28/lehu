@@ -18,6 +18,8 @@ use drm::control::{
 };
 use drm::{ClientCapability, Device as _, DriverCapability};
 
+use lehu_core::rotate::Rotate;
+
 use crate::band::{self, Band, Rect};
 use crate::cache::{self, Entry, FbCache, Gem};
 use crate::error::Error;
@@ -473,6 +475,10 @@ pub struct Display {
     cursor_plane: Option<(u32, PlaneProps)>,
     /// The largest square the cursor takes: 32 or 64.
     cursor_max: u32,
+    /// The screens are drawn turned in the panel's frame (`rotated`):
+    /// the size given out and the UI's windows are the screens', the UI
+    /// buffer and every plane the panel's.
+    rotate: Rotate,
     /// The map's marker may take the cursor plane (not with
     /// LEHU_MAP_CURSOR=0); the mouse pointer always may.
     map_cursor: bool,
@@ -867,6 +873,7 @@ impl Display {
             sprite_plane: sprite,
             cursor_plane: cursor,
             cursor_max,
+            rotate: Rotate::None,
             map_cursor,
             ui_pitch,
             video_frames: AtomicU32::new(0),
@@ -915,18 +922,53 @@ impl Display {
         Err(Error::NoCard)
     }
 
+    /// The display for screens turned in the panel's frame: a panel
+    /// mounted on its side. `width`, `height` and the UI's windows are
+    /// then the screens' (1600 x 600 on a 600 x 1600 mode); the UI buffer
+    /// stays the panel's, the screens draw themselves turned into it. Not
+    /// where the UI plane scans YUV: the display then stays as it is.
+    #[must_use]
+    pub fn rotated(mut self, rotate: Rotate) -> Self {
+        if rotate.turned() && self.ui_plane.as_ref().is_some_and(|u| u.scanout.is_some()) {
+            log::warn!(
+                "display.rotate = {} is not done on a YUV plane for the screens: not turned",
+                rotate.degrees()
+            );
+            return self;
+        }
+        if rotate.turned() {
+            let (w, h) = rotate.size(self.width, self.height);
+            log::info!(
+                "display: the screens turned {} degrees, {w}x{h} on the {}x{} panel",
+                rotate.degrees(),
+                self.width,
+                self.height
+            );
+        }
+        self.rotate = rotate;
+        self
+    }
+
+    /// How the screens are turned in the panel's frame.
+    pub fn rotation(&self) -> Rotate {
+        self.rotate
+    }
+
+    /// The display's size as the user sees it: the mode's, its sides
+    /// swapped where the screens are turned (`rotated`).
     pub fn width(&self) -> u32 {
-        self.width
+        self.rotate.size(self.width, self.height).0
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.rotate.size(self.width, self.height).1
     }
 
     /// The panel's size in millimetres as the connector reports it, (0, 0)
-    /// when it reports nothing: unknown, not a zero-sized panel.
+    /// when it reports nothing: unknown, not a zero-sized panel. As the
+    /// user sees it, like `width` and `height`.
     pub fn size_mm(&self) -> (u32, u32) {
-        (self.width_mm, self.height_mm)
+        self.rotate.size(self.width_mm, self.height_mm)
     }
 
     /// Whether there is a plane for pictures under the screens: the
@@ -1036,7 +1078,8 @@ impl Display {
     }
 
     /// Copy `h` rows of `w` pixels in `ui_format` from `pixels`, whose
-    /// rows are `pitch` bytes apart, to (`x`, `y`) of the UI buffer. The
+    /// rows are `pitch` bytes apart, to (`x`, `y`) of the UI buffer, in
+    /// the panel's own frame (turned screens are drawn turned). The
     /// screens' flush lands here: one copy per row into write-combined
     /// memory, nothing read back. False when the rectangle is not inside
     /// the panel or `pixels` does not hold the rows.
@@ -1079,18 +1122,21 @@ impl Display {
     /// Show the UI plane over rows `y0..y1` at full width: the whole screen
     /// for a home screen, a band for a toast, so rows without content never
     /// occlude the video below. A no-op when the plane already shows that
-    /// band. Waits for the flip; the first call is the modeset.
+    /// band. Waits for the flip; the first call is the modeset. The rows
+    /// are the screens' (a column of the panel where they are turned).
     pub fn ui_show(&self, y0: i32, y1: i32) -> bool {
+        let (width, height) = (self.width(), self.height());
         let Some(r) = band::clip(
             0,
             i64::from(y0),
-            i64::from(self.width),
+            i64::from(width),
             i64::from(y1),
-            self.width,
-            self.height,
+            width,
+            height,
         ) else {
             return false;
         };
+        let r = band::on_panel(r, self.rotate, width, height);
         let mut st = self.lock();
         self.ui_show_locked(&mut st, r, true)
     }
@@ -1099,19 +1145,16 @@ impl Display {
     /// buffer above live video (the volume bar, the camera's column),
     /// composited by the display engine. With `wait` false it never blocks
     /// on a vblank: false then means a flip is still pending, try again on
-    /// a later turn, so the video path never waits behind the UI.
+    /// a later turn, so the video path never waits behind the UI. The
+    /// window is the screens': where they are turned it is the same
+    /// pixels of the panel, found in its frame.
     pub fn ui_show_window(&self, x: i32, y: i32, w: u32, h: u32, wait: bool) -> bool {
         let (x, y) = (i64::from(x), i64::from(y));
-        let Some(r) = band::clip(
-            x,
-            y,
-            x + i64::from(w),
-            y + i64::from(h),
-            self.width,
-            self.height,
-        ) else {
+        let (width, height) = (self.width(), self.height());
+        let Some(r) = band::clip(x, y, x + i64::from(w), y + i64::from(h), width, height) else {
             return false;
         };
+        let r = band::on_panel(r, self.rotate, width, height);
         let mut st = self.lock();
         self.ui_show_locked(&mut st, r, wait)
     }
@@ -1627,15 +1670,22 @@ impl Display {
     }
 
     /// There is a cursor plane (refused or not): without taking the lock.
-    /// The mouse pointer is shown on it.
+    /// The mouse pointer is shown on it. Not where the screens are
+    /// turned: the cursor's picture and place are the panel's.
     pub fn has_cursor_plane(&self) -> bool {
-        self.cursor_plane.is_some()
+        self.cursor_plane.is_some() && !self.rotate.turned()
+    }
+
+    /// A map can be shown under the screens: there is a plane for it, and
+    /// the screens are not turned (its canvases are the panel's way up).
+    pub fn has_map(&self) -> bool {
+        self.has_video() && !self.rotate.turned()
     }
 
     /// The map's marker may use the cursor plane: there is one, the driver
     /// has not refused it, and LEHU_MAP_CURSOR=0 does not keep it off.
     pub fn has_cursor(&self) -> bool {
-        self.cursor_plane.is_some() && self.map_cursor && !self.lock().cursor_refused
+        self.has_cursor_plane() && self.map_cursor && !self.lock().cursor_refused
     }
 
     /// The mouse pointer with its tip at (`x`, `y`) of the panel, or none.

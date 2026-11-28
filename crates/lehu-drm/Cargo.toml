@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+lehu-core = { path = "../lehu-core" }
 drm = "0.14"
 # The atomic commit and the dumb-buffer ioctls are called directly: the safe
 # wrappers allocate per request, or hide the buffer's size.

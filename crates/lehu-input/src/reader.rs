@@ -641,7 +641,8 @@ impl<S: Sink> Reader<S> {
             self.config.swap_xy,
             self.config.invert_x,
             self.config.invert_y,
-        );
+        )
+        .turned(self.config.rotate);
         let mut namebuf = [0u8; 80];
         log::info!(
             "input: touch {name} '{}' x {}..{} y {}..{} {} slots{}",
