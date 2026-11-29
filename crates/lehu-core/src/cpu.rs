@@ -13,9 +13,10 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
-    /// A hardware float unit: VFP on ARM, FP on AArch64, SSE2 on x86-64.
+    /// A hardware float unit: VFP on ARM, FP on AArch64, F or D on RISC-V,
+    /// SSE2 on x86-64.
     pub fpu: bool,
-    /// SIMD: NEON on ARM, ASIMD on AArch64, AVX2 on x86-64.
+    /// SIMD: NEON on ARM, ASIMD on AArch64, V on RISC-V, AVX2 on x86-64.
     pub simd: bool,
     /// AES instructions.
     pub aes: bool,
@@ -116,9 +117,23 @@ fn from_hwcap(_hwcap: usize, _hwcap2: usize) -> Features {
     }
 }
 
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+fn from_hwcap(hwcap: usize, _hwcap2: usize) -> Features {
+    // One bit per single-letter extension, 'A' at bit 0. The scalar
+    // crypto extensions have no letter; the kernel's hwprobe has them.
+    let ext = |c: u8| hwcap & (1 << (c - b'A')) != 0;
+    Features {
+        fpu: ext(b'F') || ext(b'D'),
+        simd: ext(b'V'),
+        ..Features::default()
+    }
+}
+
 #[cfg(not(any(
     target_arch = "arm",
     target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
     target_arch = "x86",
     target_arch = "x86_64"
 )))]
