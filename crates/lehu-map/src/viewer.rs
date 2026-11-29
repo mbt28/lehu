@@ -1151,6 +1151,8 @@ fn run(
     // A sprite canvas the driver would not show, kept to be freed.
     let mut retired: Vec<Canvas> = Vec::new();
     let mut heading: Option<(i32, i32)> = None;
+    // The way up asked for, as last seen (where both sets are held).
+    let mut asked: Option<(i32, i32)> = None;
     let mut heading_soon: Option<(i32, i32)>;
     let mut turning: f64;
     // What a frame takes, asked for to shown, smoothed; and the last
@@ -1232,8 +1234,12 @@ fn run(
                         one.asked = inner.heading;
                         shown = None;
                     }
-                } else if inner.heading != heading {
-                    heading = inner.heading.filter(|_| !ups.is_empty());
+                } else if inner.heading != asked {
+                    // Against what was asked, not what is drawn: without
+                    // the frames the two differ for good, and the loop
+                    // would never sleep.
+                    asked = inner.heading;
+                    heading = asked.filter(|_| !ups.is_empty());
                     shown = None;
                 }
                 if inner.marker_plane != marker_plane {
@@ -1853,17 +1859,28 @@ fn run(
                     }
                     // Shown at once where the view is now, unless it went
                     // on further than the frame reaches: then the loop
-                    // again, with what is wanted now.
+                    // again, with what is wanted now. With the marker
+                    // drawn in, the frame has no road ahead of its window
+                    // and each is new anyway: it is shown as it was drawn
+                    // then, the marker in its place on it, or a drive that
+                    // moves a pixel while a frame is turned would have
+                    // every frame thrown away and none shown.
                     let now = {
                         let inner = shared.lock();
                         (inner.want, inner.heading, inner.position, inner.progress)
                     };
                     let h_now = now.1.map_or(h, unit_up);
-                    match place_up(&drawn, &now.0, h_now, size, panel, UP_LOOSE) {
-                        Some(src) => {
+                    let was = (job.view, job.h);
+                    let baked = sprites.is_none();
+                    match place_drawn(&drawn, (now.0, h_now), was, baked, size, panel) {
+                        Some((true, src)) => {
                             want = now.0;
                             position = now.2;
                             progress = now.3;
+                            just_drawn = Some((started, render_done_ms, joined_ms));
+                            (i, src)
+                        }
+                        Some((false, src)) => {
                             just_drawn = Some((started, render_done_ms, joined_ms));
                             (i, src)
                         }
@@ -2284,6 +2301,29 @@ fn place_up(
     };
     let (x, y) = u.window_within(&at, h, size, panel, tolerance)?;
     Some([x as f32, y as f32, panel.0 as f32, panel.1 as f32])
+}
+
+/// Where a frame just turned is shown, and whether that is for the view
+/// as it is `now` (the view and its way up): for that when the frame
+/// holds it; else, with the marker drawn into the frame (`baked`), for
+/// the view it `was` drawn for, which it always holds. None: not shown,
+/// another is turned (with the marker on its plane the frame shown before
+/// was moved along meanwhile, and this one would step back).
+fn place_drawn(
+    drawn: &UpHeld,
+    now: (View, (i64, i64)),
+    was: (View, (i64, i64)),
+    baked: bool,
+    size: (u32, u32),
+    panel: (u32, u32),
+) -> Option<(bool, [f32; 4])> {
+    if let Some(src) = place_up(drawn, &now.0, now.1, size, panel, UP_LOOSE) {
+        return Some((true, src));
+    }
+    if !baked {
+        return None;
+    }
+    place_up(drawn, &was.0, was.1, size, panel, UP_LOOSE).map(|src| (false, src))
 }
 
 /// The part `src` scaled by `scale` about the view's point on the panel (2:
@@ -3502,6 +3542,117 @@ mod tests {
             div: 1,
             rough: false,
         }
+    }
+
+    /// A drive straight on at `kmh`, the marker drawn into the frames (no
+    /// plane for it), on the 1160 x 600 the map has of a 1600 x 600 panel:
+    /// each frame turned for the view at its start and shown `ms` later,
+    /// when the view has moved on. How many of `frames` are shown;
+    /// `as_drawn` false: as it was before, only those that hold the view
+    /// as it is by then.
+    fn shown_on_a_drive(zoom: u8, kmh: f64, ms: f64, frames: u32, as_drawn: bool) -> u32 {
+        let panel = (1160, 600);
+        let frame = UpFrame::of(panel);
+        // Northwards in Luxembourg: up the frame.
+        let h = unit_up((0, -1));
+        let start = crate::view::world_from_degrees(49.6116, 6.13).unwrap();
+        let px = kmh / 3.6 * ms / 1000.0 / crate::track::metres_per_px(start.1);
+        let at = |n: u32| View {
+            zoom,
+            x: start.0,
+            y: start.1 - (f64::from(n) * px) as i64,
+        };
+        (0..frames)
+            .filter(|&n| {
+                let was = at(n);
+                let drawn = UpHeld {
+                    zoom,
+                    p: (fine(zoom, was.x), fine(zoom, was.y)),
+                    h,
+                    anchor: frame.anchor,
+                    top: frame.top,
+                    progress: None,
+                    div: 1,
+                    rough: false,
+                };
+                let now = (at(n + 1), h);
+                place_drawn(&drawn, now, (was, h), as_drawn, frame.size, panel).is_some()
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn a_frame_with_the_marker_drawn_in_is_shown_though_the_drive_moved_on() {
+        // What went wrong on a unit without a plane for the marker: the
+        // frame has no road ahead of its window, so once the drive moved
+        // a pixel of the zoom while a frame was turned (27 ms there; at
+        // 50 km/h a quarter of a pixel at zoom 16, one at zoom 18) the
+        // frame no longer held the view, was thrown away and the next
+        // turned, for as long as the drive kept its speed.
+        let panel = (1160, 600);
+        let frame = UpFrame::of(panel);
+        let h = unit_up((0, -1));
+        let view = View {
+            zoom: 18,
+            x: 140_000_000 << 2,
+            y: 90_000_000 << 2,
+        };
+        let drawn = UpHeld {
+            zoom: 18,
+            p: (fine(18, view.x), fine(18, view.y)),
+            h,
+            anchor: frame.anchor,
+            top: frame.top,
+            progress: None,
+            div: 1,
+            rough: false,
+        };
+        let s = WORLD_Z - 18;
+        let on = View {
+            y: view.y - (1 << s),
+            ..view
+        };
+        assert_eq!(place_up(&drawn, &on, h, frame.size, panel, UP_LOOSE), None);
+        // With the marker on its plane that stays so: another is turned.
+        assert_eq!(
+            place_drawn(&drawn, (on, h), (view, h), false, frame.size, panel),
+            None
+        );
+        // Drawn in: shown as it was drawn, the window where it was.
+        let (now, src) = place_drawn(&drawn, (on, h), (view, h), true, frame.size, panel).unwrap();
+        assert!(!now);
+        assert_eq!(
+            src,
+            [
+                frame.window.0 as f32,
+                frame.window.1 as f32,
+                panel.0 as f32,
+                panel.1 as f32
+            ]
+        );
+        // A view it still holds (not moved, or moved back a little) is
+        // shown as it is now.
+        let back = View {
+            y: view.y + (3 << s),
+            ..view
+        };
+        let (now, _) = place_drawn(&drawn, (back, h), (view, h), true, frame.size, panel).unwrap();
+        assert!(now);
+        // Along a drive every frame is shown, at the set's last zoom and
+        // one and two past it, slow and fast.
+        for zoom in [16, 17, 18] {
+            for kmh in [0.0, 5.0, 50.0, 130.0] {
+                assert_eq!(
+                    shown_on_a_drive(zoom, kmh, 27.0, 400, true),
+                    400,
+                    "zoom {zoom} at {kmh} km/h"
+                );
+            }
+        }
+        // As it was: most frames shown at zoom 16, next to none at 18.
+        let before = |zoom| shown_on_a_drive(zoom, 50.0, 27.0, 400, false);
+        assert!(before(16) > 200, "{} at zoom 16", before(16));
+        assert!(before(18) < 40, "{} at zoom 18", before(18));
     }
 
     /// `view` moved `dx`, `dy` pixels of its zoom.
