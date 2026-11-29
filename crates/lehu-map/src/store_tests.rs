@@ -188,6 +188,8 @@ fn night_compare() {
                     crate::viewer::draw_names(
                         n,
                         &mut nv12::Surface {
+                            turn: lehu_core::rotate::Rotate::None,
+                            whole: (0, 0),
                             pixels: &mut canvas,
                             pitch: cw,
                             chroma: cw * ch,

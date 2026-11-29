@@ -11,13 +11,15 @@
 //! copied out whole first (one burst copy). It is then untiled, or taken row by row, into a linear
 //! NV12 tile, its full-range JPEG levels mapped to the limited range the
 //! display's colour conversion expects unless the display takes them as
-//! they are.
+//! they are; and turned, for a panel on its side, on the way.
 
 use std::ffi::{CStr, c_char, c_int};
 use std::io;
 use std::ptr::NonNull;
 
-use crate::nv12::{FULL_TO_LIMITED_C, FULL_TO_LIMITED_Y};
+use lehu_core::rotate::Rotate;
+
+use crate::nv12::{self, FULL_TO_LIMITED_C, FULL_TO_LIMITED_Y};
 
 #[repr(C)]
 struct Raw {
@@ -72,11 +74,15 @@ pub struct HwJpeg {
     picture: usize,
     /// The engine's buffer is cached memory, read where it lies.
     cached: bool,
-    /// The picture, copied out of an uncached buffer.
+    /// The picture, copied out of an uncached buffer; and a tile to untile
+    /// into, or to gather rows in, before it is turned.
     staging: Vec<u8>,
+    scratch: Vec<u8>,
     /// The levels left as the engine made them (full range: the display
     /// is told so), not mapped to the limited range while untiling.
     full_range: bool,
+    /// The tiles come out turned (`nv12::turn_tile`).
+    turn: Rotate,
 }
 
 // SAFETY: the session is a descriptor and two mappings, used by one owner
@@ -146,18 +152,6 @@ impl HwJpeg {
             Layout::Linear { pitch, chroma } => chroma + pitch * (side / 2),
         };
         let cached = cached != 0;
-        log::info!(
-            "map: the video engine's pictures are {}, in {} memory",
-            match layout {
-                Layout::Tiled { .. } => "in 32 x 32 tiles".to_string(),
-                Layout::Linear { pitch, .. } => format!("in rows of {pitch} bytes"),
-            },
-            if cached {
-                "cached"
-            } else {
-                "uncached (copied out first)"
-            }
-        );
         let hw = Self {
             raw,
             side,
@@ -165,9 +159,34 @@ impl HwJpeg {
             picture,
             cached,
             staging: if cached { Vec::new() } else { vec![0; picture] },
+            scratch: Vec::new(),
             full_range: false,
+            turn: Rotate::None,
         };
+        log::info!("map: the video engine's pictures are {}", hw.pictures());
         Ok((hw, path))
+    }
+
+    /// How the engine's pictures come, in words: their layout, and
+    /// whether their memory is read where it lies.
+    pub fn pictures(&self) -> String {
+        format!(
+            "{}, in {} memory",
+            match self.layout {
+                Layout::Tiled { .. } => "in 32 x 32 tiles".to_string(),
+                Layout::Linear { pitch, .. } => format!("in rows of {pitch} bytes"),
+            },
+            if self.cached {
+                "cached"
+            } else {
+                "uncached (copied out first)"
+            }
+        )
+    }
+
+    /// The tiles come out turned, as a panel on its side scans them.
+    pub fn set_turn(&mut self, turn: Rotate) {
+        self.turn = turn;
     }
 
     /// Leave the tiles full range (the display converts them so), or map
@@ -177,7 +196,8 @@ impl HwJpeg {
     }
 
     /// Decode `data` into `dst`: a linear NV12 tile, limited range (or
-    /// full, as `set_full_range` said), `side * side * 3 / 2` bytes.
+    /// full, as `set_full_range` said), `side * side * 3 / 2` bytes,
+    /// turned as `set_turn` said.
     pub fn decode(&mut self, data: &[u8], dst: &mut [u8]) -> Result<(), HwError> {
         let mut out: *const u8 = std::ptr::null();
         let mut out_len = 0usize;
@@ -215,7 +235,15 @@ impl HwJpeg {
         if dst.len() < self.side * self.side * 3 / 2 {
             return Err(HwError::Io(io::Error::other("short tile")));
         }
-        to_tile(picture, self.layout, self.side, self.full_range, dst);
+        to_tile(
+            picture,
+            self.layout,
+            self.side,
+            self.full_range,
+            self.turn,
+            &mut self.scratch,
+            dst,
+        );
         Ok(())
     }
 }
@@ -228,21 +256,60 @@ impl Drop for HwJpeg {
 }
 
 /// The engine's picture `src`, laid out as `layout`, of `side` x `side`
-/// pixels, as a linear NV12 tile in `dst`: untiled, or its rows copied,
-/// its levels as they are (`full_range`) or mapped to the limited range
-/// on the way.
-pub fn to_tile(src: &[u8], layout: Layout, side: usize, full_range: bool, dst: &mut [u8]) {
+/// pixels, as a linear NV12 tile in `dst`: its levels as they are
+/// (`full_range`) or mapped to the limited range, and turned by `turn`.
+/// `scratch` is a tile's worth of memory kept between calls.
+///
+/// Not turned, the picture is untiled, or its rows copied, straight into
+/// `dst`, the levels mapped on the way: one pass. Turned, a picture in
+/// rows as long as the tile's is turned from where it lies, one pass too;
+/// one in tiles or in longer rows goes through `scratch` first.
+pub fn to_tile(
+    src: &[u8],
+    layout: Layout,
+    side: usize,
+    full_range: bool,
+    turn: Rotate,
+    scratch: &mut Vec<u8>,
+    dst: &mut [u8],
+) {
+    let bytes = side * side * 3 / 2;
     let (y_map, c_map) = if full_range {
         (&IDENTITY, &IDENTITY)
     } else {
         (&FULL_TO_LIMITED_Y, &FULL_TO_LIMITED_C)
     };
-    match layout {
+    let plain = |src: &[u8], dst: &mut [u8]| match layout {
         Layout::Tiled { luma } => untile_with(src, side, luma, dst, y_map, c_map),
         Layout::Linear { pitch, chroma } => {
             let maps = (!full_range).then_some((y_map, c_map));
             rows(src, pitch, chroma, side, dst, maps);
         }
+    };
+    if !turn.turned() {
+        plain(src, dst);
+        return;
+    }
+    // Turning is written for the map's tiles, 256 a side.
+    let as_tile = matches!(layout, Layout::Linear { pitch, chroma } if pitch == side && chroma == side * side);
+    if as_tile && side == 256 {
+        nv12::turn_tile(&src[..bytes], dst, turn);
+        if !full_range {
+            let (y, c) = dst.split_at_mut(side * side);
+            y.iter_mut().for_each(|v| *v = y_map[usize::from(*v)]);
+            c[..side * side / 2]
+                .iter_mut()
+                .for_each(|v| *v = c_map[usize::from(*v)]);
+        }
+        return;
+    }
+    scratch.resize(bytes, 0);
+    plain(src, scratch);
+    if side == 256 {
+        nv12::turn_tile(scratch, dst, turn);
+    } else {
+        // No tile of the map's: left as it lies.
+        dst[..bytes].copy_from_slice(scratch);
     }
 }
 

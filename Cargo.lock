@@ -2451,6 +2451,7 @@ name = "lehu-map"
 version = "0.3.0"
 dependencies = [
  "cc",
+ "lehu-core",
  "lehu-drm",
  "lehu-image",
  "libc",

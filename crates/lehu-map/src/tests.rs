@@ -361,9 +361,11 @@ fn the_engines_picture_in_plain_rows_comes_out_as_the_tiled_one_does() {
     let tile = engine_tile();
     assert!((0..=255u8).all(|v| tile.contains(&v)));
     let tiled = in_tiles(&tile);
-    let made = |src: &[u8], layout: Engine, full: bool| {
+    let none = lehu_core::rotate::Rotate::None;
+    let mut scratch = Vec::new();
+    let mut made = |src: &[u8], layout: Engine, full: bool| {
         let mut out = vec![0u8; tile.len()];
-        to_tile(src, layout, 256, full, &mut out);
+        to_tile(src, layout, 256, full, none, &mut scratch, &mut out);
         out
     };
     let st12 = Engine::Tiled { luma: 65536 };
@@ -871,6 +873,7 @@ fn pattern_tiles() -> Vec<Vec<u8>> {
 fn turned(up: (i64, i64)) -> Vec<u8> {
     let tiles = pattern_tiles();
     let grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: tiles.iter().map(|t| Some(t.as_slice())).collect(),
         cols: 2,
         rows: 2,
@@ -974,6 +977,7 @@ fn a_frame_turned_in_blocks_and_words_is_the_frame_turned_plainly() {
         })
         .collect();
     let mut grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: tiles.iter().map(|t| Some(t.as_slice())).collect(),
         cols: 3,
         rows: 3,
@@ -1045,6 +1049,7 @@ fn a_frame_turned_in_blocks_and_words_is_the_frame_turned_plainly() {
                         down,
                         block,
                         colour,
+                        lehu_core::rotate::Rotate::None,
                     );
                     let got = &bytes[offset..offset + len];
                     // Rows are `pitch` apart: only the picture's own bytes.
@@ -1103,6 +1108,7 @@ fn a_frame_from_swapped_tiles_is_the_frame_from_the_tiles_as_they_are() {
         })
         .collect();
     let mut grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: tiles.iter().map(|t| Some(t.as_slice())).collect(),
         cols: 3,
         rows: 2,
@@ -1121,6 +1127,7 @@ fn a_frame_from_swapped_tiles_is_the_frame_from_the_tiles_as_they_are() {
         .collect();
     // The same tiles, column by column.
     let swapped = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: (0..3)
             .flat_map(|c| (0..2).map(move |r| r * 3 + c))
             .map(|at| grid.tiles[at].map(|_| turned[at].as_slice()))
@@ -1168,6 +1175,7 @@ fn a_frame_from_swapped_tiles_is_the_frame_from_the_tiles_as_they_are() {
                     across,
                     down,
                     colour,
+                    lehu_core::rotate::Rotate::None,
                 );
                 assert!(got == plain, "at {degrees} deg x{scale}, {colour:?}");
             }
@@ -1277,6 +1285,7 @@ fn heading_east_right_on_the_panel_is_south() {
 fn off_the_grid_the_frame_is_land() {
     let tiles = pattern_tiles();
     let grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: vec![Some(tiles[0].as_slice()), None, None, None],
         cols: 2,
         rows: 2,
@@ -1329,6 +1338,7 @@ fn at_any_angle_every_pixel_is_the_one_under_it() {
         }
     }
     let grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: vec![
             Some(&tiles[0][..]),
             Some(&tiles[1][..]),
@@ -1474,6 +1484,7 @@ fn heading_up_cost() {
     let one = pattern_tiles();
     let tiles: Vec<Vec<u8>> = (0..20).map(|i| one[i % 4].clone()).collect();
     let grid = nv12::Grid {
+        turn: lehu_core::rotate::Rotate::None,
         tiles: tiles.iter().map(|t| Some(t.as_slice())).collect(),
         cols: 5,
         rows: 4,
@@ -1553,6 +1564,8 @@ fn plain(y: u8, c: [u8; 2]) -> Vec<u8> {
 
 fn surface(buf: &mut [u8]) -> nv12::Surface<'_> {
     nv12::Surface {
+        turn: lehu_core::rotate::Rotate::None,
+        whole: (0, 0),
         pixels: buf,
         pitch: 200,
         chroma: 200 * 100,
@@ -1825,6 +1838,8 @@ fn labelled_shot() {
                         &mut tiles,
                         Some(&mut names),
                         &mut nv12::Surface {
+                            turn: lehu_core::rotate::Rotate::None,
+                            whole: (0, 0),
                             pixels: &mut buf,
                             pitch,
                             chroma,
@@ -1861,6 +1876,8 @@ fn labelled_shot() {
     crate::viewer::draw_names(
         &mut names,
         &mut nv12::Surface {
+            turn: lehu_core::rotate::Rotate::None,
+            whole: (0, 0),
             pixels: &mut canvas,
             pitch: cw,
             chroma: cw * chh,
@@ -1939,6 +1956,8 @@ fn labels_cost() {
         let before = names.drawn;
         names.draw(
             &mut nv12::Surface {
+                turn: lehu_core::rotate::Rotate::None,
+                whole: (0, 0),
                 pixels: &mut buf,
                 pitch,
                 chroma,
@@ -2001,6 +2020,8 @@ fn labels_cost() {
                     &mut tiles,
                     names,
                     &mut nv12::Surface {
+                        turn: lehu_core::rotate::Rotate::None,
+                        whole: (0, 0),
                         pixels: &mut buf,
                         pitch,
                         chroma,
@@ -2060,6 +2081,7 @@ fn a_camera_sign_is_drawn_inside_its_clip() {
         (w as u32, h as u32),
         whole,
         (32, 24),
+        lehu_core::rotate::Rotate::None,
     );
     let luma = |b: &[u8], x: usize, y: usize| b[y * pitch + x];
     let pair = |b: &[u8], x: usize, y: usize| {
@@ -2085,6 +2107,7 @@ fn a_camera_sign_is_drawn_inside_its_clip() {
         (w as u32, h as u32),
         (0, 0, 32, h as i64),
         (32, 24),
+        lehu_core::rotate::Rotate::None,
     );
     assert_eq!(luma(&half, 32 + 10, 24), 120);
     assert_eq!(pair(&half, 32 + 10, 24), (128, 128));
@@ -2098,6 +2121,7 @@ fn a_camera_sign_is_drawn_inside_its_clip() {
         (w as u32, h as u32),
         whole,
         (-40, 200),
+        lehu_core::rotate::Rotate::None,
     );
     assert_eq!(off, blank());
     // LEHU_SHOTS=<dir>: the sign four times its size, to look at.
@@ -2180,6 +2204,7 @@ fn turn_bench() {
                     down,
                     block,
                     nv12::Colour::Whole,
+                    lehu_core::rotate::Rotate::None,
                 );
                 b = b.min(t.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2201,6 +2226,7 @@ fn turn_bench() {
                 across,
                 down,
                 nv12::Colour::Coarse,
+                lehu_core::rotate::Rotate::None,
             );
             coarse = coarse.min(t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2472,6 +2498,8 @@ fn names_bench() {
                 crate::viewer::draw_names(
                     &mut names,
                     &mut nv12::Surface {
+                        turn: lehu_core::rotate::Rotate::None,
+                        whole: (0, 0),
                         pixels: &mut buf,
                         pitch,
                         chroma,
@@ -2500,6 +2528,8 @@ fn names_bench() {
             crate::viewer::draw_names(
                 &mut names,
                 &mut nv12::Surface {
+                    turn: lehu_core::rotate::Rotate::None,
+                    whole: (0, 0),
                     pixels: &mut buf,
                     pitch,
                     chroma,

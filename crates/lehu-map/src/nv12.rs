@@ -3,6 +3,15 @@
 //! The map's pixels: NV12, limited range, BT.601, which the display's
 //! colour conversion turns back into RGB. A tile is its luma rows, then
 //! its chroma rows (Cb, Cr pairs, half as many).
+//!
+//! On a panel mounted on its side (`display.rotate`) the pictures lie
+//! turned in their buffers, as the panel scans them, and are drawn so:
+//! the tiles are kept turned (`turn_tile`), a frame's rows are the
+//! buffer's (`rotate_with`), and what is drawn over them is drawn where
+//! and which way round it lies there (`Surface`). Nothing is drawn
+//! upright first and turned after.
+
+use lehu_core::rotate::Rotate;
 
 /// JPEG's full-range luma (0..255) to the limited range (16..235).
 pub const FULL_TO_LIMITED_Y: [u8; 256] = range(219, 16);
@@ -346,7 +355,8 @@ pub const SIGN_REACH: i64 = SIGN_R + 1;
 
 /// Draw the speed camera sign centred at (`cx`, `cy`) on an NV12 canvas,
 /// only inside `clip` (left, top, right, bottom, in pixels; a chroma pair
-/// only when its whole block is inside). Written, not read.
+/// only when its whole block is inside). Written, not read. `turn`: how
+/// the picture lies in the canvas, the camera in it turned the same way.
 pub fn camera_sign(
     dst: &mut [u8],
     pitch: usize,
@@ -354,6 +364,7 @@ pub fn camera_sign(
     (width, height): (u32, u32),
     clip: (i64, i64, i64, i64),
     (cx, cy): (i64, i64),
+    turn: Rotate,
 ) {
     let (cl, ct) = (clip.0.max(0), clip.1.max(0));
     let (cr, cb) = (clip.2.min(i64::from(width)), clip.3.min(i64::from(height)));
@@ -363,8 +374,11 @@ pub fn camera_sign(
     let ring = ycc(SIGN_RING);
     let (fill_y, ink_y) = (ycc(SIGN_FILL).0, ycc(SIGN_INK).0);
     let inside = |dx: i64, dy: i64, r: i64| dx * dx + dy * dy <= r * r;
-    // The camera: a body, the bump on its top, a lens in it.
+    // The camera: a body, the bump on its top, a lens in it; by where
+    // the pixel is from the sign's middle as the user sees it.
+    let upright = turn.back();
     let ink = |dx: i64, dy: i64| {
+        let (dx, dy) = upright.way((dx, dy));
         let body = (-5..=5).contains(&dx) && (-2..=4).contains(&dy);
         let bump = (-2..=1).contains(&dx) && (-4..=-3).contains(&dy);
         let lens = dx * dx + (dy - 1) * (dy - 1) <= 4;
@@ -499,18 +513,58 @@ pub const MARKER_REACH: i64 = 23;
 /// Draw the heading arrow centred at (`cx`, `cy`), pointing along
 /// `heading` (any length, x right, y down), on an NV12 canvas as `dot`
 /// does: a blue arrowhead with a white edge.
+#[cfg(test)]
 pub fn arrow(
+    dst: &mut [u8],
+    pitch: usize,
+    chroma: usize,
+    size: (u32, u32),
+    at: (i64, i64),
+    heading: (i32, i32),
+) {
+    arrow_with(dst, pitch, chroma, size, at, heading, |p| p, |p| p);
+}
+
+/// The dot or the arrow on `out`, at the pixel `at` of the picture as the
+/// user sees it and along `heading` there: turned with the picture where
+/// it lies turned in its buffer.
+pub fn marker_on(out: &mut Surface<'_>, at: (i64, i64), heading: Option<(i32, i32)>) {
+    let bounds = out.bounds();
+    let (turn, whole) = (out.turn, out.whole);
+    let pixel = |p: (i64, i64)| turn.pixel(p, whole.0, whole.1);
+    match heading {
+        None => dot(out.pixels, out.pitch, out.chroma, bounds, pixel(at)),
+        Some(h) => arrow_with(
+            out.pixels,
+            out.pitch,
+            out.chroma,
+            bounds,
+            at,
+            h,
+            pixel,
+            |p| turn.point(p, 16, whole.0, whole.1),
+        ),
+    }
+}
+
+/// `arrow`, worked out at (`cx`, `cy`) along `heading` and then put where
+/// `pixel` has that pixel and `point` its corners (1/16 px) on the canvas:
+/// as they are, or turned with a picture that lies turned.
+#[allow(clippy::too_many_arguments)]
+fn arrow_with(
     dst: &mut [u8],
     pitch: usize,
     chroma: usize,
     size: (u32, u32),
     (cx, cy): (i64, i64),
     heading: (i32, i32),
+    pixel: impl Fn((i64, i64)) -> (i64, i64),
+    point: impl Fn((i64, i64)) -> (i64, i64),
 ) {
     let (hx, hy) = (f64::from(heading.0), f64::from(heading.1));
     let len = hx.hypot(hy);
     if len == 0.0 {
-        dot(dst, pitch, chroma, size, (cx, cy));
+        dot(dst, pitch, chroma, size, pixel((cx, cy)));
         return;
     }
     let (ux, uy) = (hx / len, hy / len);
@@ -520,7 +574,7 @@ pub fn arrow(
         let at = |along: f64, across: f64| {
             let x = cx as f64 + ux * along - uy * across;
             let y = cy as f64 + uy * along + ux * across;
-            ((x * 16.0) as i64, (y * 16.0) as i64)
+            point(((x * 16.0) as i64, (y * 16.0) as i64))
         };
         let tip = at(r, 0.0);
         let left = at(-0.8 * r, -0.75 * r);
@@ -964,11 +1018,36 @@ pub struct Grid<'a> {
     /// c and column r, `cols` and `rows` counted that way. The same
     /// picture, for a frame whose rows run down the tiles (`rotate`).
     pub swapped: bool,
+    /// The grid and each of its tiles lie turned (`turn_tile`), as the
+    /// tiles are kept for a panel on its side: the pixel (x, y) of the
+    /// grid as the map lies is at `turn.pixel((x, y), ..)` of the grid as
+    /// laid out, and `swapped` swaps that. `cols` and `rows` are counted
+    /// as it is laid out. The same picture again.
+    pub turn: Rotate,
 }
 
 impl Grid<'_> {
-    /// A grid point or step as the grid is laid out.
+    /// A step on the map as the grid is laid out.
     fn laid(&self, v: (i64, i64)) -> (i64, i64) {
+        let v = self.turn.way(v);
+        if self.swapped { (v.1, v.0) } else { v }
+    }
+
+    /// A point of the map's grid (1/65536 pixels) as the grid is laid
+    /// out: the last 65536th of a pixel one way is the first the other.
+    fn laid_point(&self, (x, y): (i64, i64)) -> (i64, i64) {
+        // The size of the grid as the map lies, in 1/65536 pixels.
+        let (cols, rows) = if self.swapped != self.turn.turned() {
+            (self.rows, self.cols)
+        } else {
+            (self.cols, self.rows)
+        };
+        let (w, h) = ((cols * self.side) as i64, (rows * self.side) as i64);
+        let v = match self.turn {
+            Rotate::None => (x, y),
+            Rotate::Right => ((h << 16) - 1 - y, x),
+            Rotate::Left => (y, (w << 16) - 1 - x),
+        };
         if self.swapped { (v.1, v.0) } else { v }
     }
 
@@ -976,6 +1055,89 @@ impl Grid<'_> {
     /// (`block_for`).
     fn block(&self, across: (i64, i64)) -> usize {
         block_for(self.laid(across))
+    }
+}
+
+/// An NV12 tile of 256 pixels a side turned a quarter, as a panel on its
+/// side scans it: the sample at (x, y) of `src` at `turn.pixel((x, y),
+/// 256, 256)` of `dst`, the luma and the chroma's pairs alike (a pair is
+/// for two by two pixels, so it turns as one). The tiles of a turned
+/// display are kept so, each turned once when it is decoded: a canvas is
+/// then composed from them row by row and a frame turned from them as on
+/// any display. Read and written as `swap_tile` does, sixteen of the
+/// tile's rows at a time. Not turned at all: a copy.
+pub fn turn_tile(src: &[u8], dst: &mut [u8], turn: Rotate) {
+    const S: usize = 256;
+    const P: usize = S / 2;
+    match turn {
+        Rotate::None => {
+            if let (Some(src), Some(dst)) = (src.get(..S * S * 3 / 2), dst.get_mut(..S * S * 3 / 2))
+            {
+                dst.copy_from_slice(src);
+            }
+        }
+        // `dst`'s row r and column c is the tile's column r, counted from
+        // its bottom row up.
+        Rotate::Right => turn_by(
+            src,
+            dst,
+            |r, c| ((S - 1 - c) << 8) | r,
+            |r, c| ((P - 1 - c) << 8) | (2 * r),
+        ),
+        // The tile's row c, counted from its right column back.
+        Rotate::Left => turn_by(
+            src,
+            dst,
+            |r, c| (c << 8) | (S - 1 - r),
+            |r, c| (c << 8) | (2 * (P - 1 - r)),
+        ),
+    }
+}
+
+/// A tile into `dst`, each luma sample of `dst`'s row `r` and column `c`
+/// from byte `luma(r, c)` of `src`'s luma, each pair from the two bytes at
+/// `pair(r, c)` of its chroma (rows and columns of pairs).
+#[inline(always)]
+fn turn_by(
+    src: &[u8],
+    dst: &mut [u8],
+    luma: impl Fn(usize, usize) -> usize,
+    pair: impl Fn(usize, usize) -> usize,
+) {
+    const S: usize = 256;
+    let (Some(src), Some(dst)) = (src.get(..S * S * 3 / 2), dst.get_mut(..S * S * 3 / 2)) else {
+        return;
+    };
+    let (sy, sc) = src.split_at(S * S);
+    let (dy, dc) = dst.split_at_mut(S * S);
+    let sy: &[u8; S * S] = sy.try_into().expect("a tile's luma");
+    let sc: &[u8; S * S / 2] = sc.try_into().expect("a tile's chroma");
+    for r0 in (0..S).step_by(64) {
+        for c0 in (0..S).step_by(16) {
+            for r in r0..r0 + 64 {
+                let Some(out) = dy.get_mut(r * S + c0..r * S + c0 + 16) else {
+                    return;
+                };
+                for (i, four) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = |k: usize| sy[luma(r, c0 + 4 * i + k) & 0xffff];
+                    *four = [at(0), at(1), at(2), at(3)];
+                }
+            }
+        }
+    }
+    for r0 in (0..S / 2).step_by(16) {
+        for c0 in (0..S / 2).step_by(16) {
+            for r in r0..r0 + 16 {
+                let Some(out) = dc.get_mut(r * S + 2 * c0..r * S + 2 * c0 + 32) else {
+                    return;
+                };
+                for (i, four) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = |k: usize| pair(r, c0 + 2 * i + k) & 0x7ffe;
+                    let (a, b) = (at(0), at(1));
+                    *four = [sc[a], sc[a + 1], sc[b], sc[b + 1]];
+                }
+            }
+        }
     }
 }
 
@@ -1121,11 +1283,19 @@ pub fn rotate(
         down,
         grid.block(across),
         Colour::Whole,
+        Rotate::None,
     );
 }
 
 /// `rotate` with the colour of `colour`: coarse is a quarter of the
 /// colour's samples, for a frame that is on the panel a moment only.
+///
+/// `lies`: how the frame lies in `dst`, for a panel on its side. `dst`,
+/// `size`, `anchor`, `across` and `down` are then the buffer's (a pixel
+/// right in the buffer is a pixel up or down to the user), and only the
+/// colour needs to know: a pair is sampled at the middle of its block as
+/// the user sees it, so that the turned frame is the upright one, turned,
+/// to the last sample.
 #[allow(clippy::too_many_arguments)]
 pub fn rotate_with(
     grid: &Grid<'_>,
@@ -1138,6 +1308,7 @@ pub fn rotate_with(
     across: (i64, i64),
     down: (i64, i64),
     colour: Colour,
+    lies: Rotate,
 ) {
     rotate_blocks(
         grid,
@@ -1151,6 +1322,7 @@ pub fn rotate_with(
         down,
         grid.block(across),
         colour,
+        lies,
     );
 }
 
@@ -1180,10 +1352,37 @@ pub(crate) fn rotate_blocks(
     down: (i64, i64),
     block: usize,
     colour: Colour,
+    lies: Rotate,
 ) {
     debug_assert_eq!(grid.side, 256, "the tiles are found by shifting");
-    // A swapped grid is sampled at the swapped point: the same sample.
-    let (origin, across, down) = (grid.laid(origin), grid.laid(across), grid.laid(down));
+    // From a block's first sample (its top left pixel in the buffer) to
+    // where its colour is sampled: for two by two pixels their middle, for
+    // four by four two pixels right and down of the top left, both as the
+    // user sees the block. In a frame that lies turned the buffer's top
+    // left pixel is another corner of it: clockwise its bottom left (up is
+    // a pixel right in the buffer), the other way its top right.
+    let (a, d) = (across, down);
+    let half = |p: i64, q: i64| (p + q) / 2;
+    let (mid, mid4) = match lies {
+        Rotate::None => (
+            (half(a.0, d.0), half(a.1, d.1)),
+            (2 * (a.0 + d.0), 2 * (a.1 + d.1)),
+        ),
+        // As the user sees it, right is `d` and down is `-a`.
+        Rotate::Right => (
+            (half(d.0, -a.0) + a.0, half(d.1, -a.1) + a.1),
+            (2 * d.0 + a.0, 2 * d.1 + a.1),
+        ),
+        // Right is `-d` and down is `a`.
+        Rotate::Left => (
+            (half(-d.0, a.0) + d.0, half(-d.1, a.1) + d.1),
+            (2 * a.0 + d.0, 2 * a.1 + d.1),
+        ),
+    };
+    let (mid, mid4) = (grid.laid(mid), grid.laid(mid4));
+    // A grid laid out swapped or turned is sampled at the point laid out
+    // the same way: the same sample.
+    let (origin, across, down) = (grid.laid_point(origin), grid.laid(across), grid.laid(down));
     let block = (block & !3).clamp(4, BLOCK_MAX);
     let (w, h) = (width as usize, height as usize);
     let rows = Rows {
@@ -1225,15 +1424,15 @@ pub(crate) fn rotate_blocks(
             // The chroma, sampled at each two by two block's middle: half
             // a pixel right and down.
             Colour::Whole => {
-                from.0 = from.0.wrapping_add(((across.0 + down.0) / 2) as u32);
-                from.1 = from.1.wrapping_add(((across.1 + down.1) / 2) as u32);
+                from.0 = from.0.wrapping_add(mid.0 as u32);
+                from.1 = from.1.wrapping_add(mid.1 as u32);
                 rows.chroma_block(part, pitch, h / 2, n & !1, from, (vx2, vy2), &pairs);
             }
             // At each four by four block's middle: two pixels right and
             // down.
             Colour::Coarse => {
-                from.0 = from.0.wrapping_add((2 * (across.0 + down.0)) as u32);
-                from.1 = from.1.wrapping_add((2 * (across.1 + down.1)) as u32);
+                from.0 = from.0.wrapping_add(mid4.0 as u32);
+                from.1 = from.1.wrapping_add(mid4.1 as u32);
                 let down4 = (vx2.wrapping_mul(2), vy2.wrapping_mul(2));
                 rows.coarse_block(part, pitch, h / 2, n & !1, from, down4, &wide);
             }
@@ -1672,11 +1871,58 @@ fn pair_run_twice(
 
 /// An NV12 picture to draw on: its bytes, its rows `pitch` bytes apart,
 /// its chroma from byte `chroma`, `size` pixels.
+///
+/// For a panel on its side the picture lies turned in the buffer
+/// (`turn`): `size` is still what is drawn on as the user sees it, a part
+/// from the top left of the `whole` picture, and `pixels`, `pitch` and
+/// `chroma` are the buffer's, whose rows are the panel's. What is drawn
+/// is given as the user sees it and put where it lies in the buffer
+/// (`point`, `pixel`, `edges`, `way`), then drawn there in the buffer's
+/// own rows.
 pub struct Surface<'a> {
     pub pixels: &'a mut [u8],
     pub pitch: usize,
     pub chroma: usize,
     pub size: (u32, u32),
+    /// How the picture lies in the buffer, and the whole picture's size
+    /// as the user sees it (the buffer's, swapped where it is turned).
+    pub turn: Rotate,
+    pub whole: (u32, u32),
+}
+
+impl Surface<'_> {
+    /// The size nothing is drawn outside of, in the buffer's frame: the
+    /// part drawn on, or the whole buffer where the picture lies turned
+    /// (the part is then not at the buffer's top left; what keeps to it
+    /// is given its edges).
+    pub fn bounds(&self) -> (u32, u32) {
+        if self.turn.turned() {
+            self.turn.size(self.whole.0, self.whole.1)
+        } else {
+            self.size
+        }
+    }
+
+    /// A point of the picture (1/16 pixels) in the buffer.
+    pub fn point(&self, p: (i64, i64)) -> (i64, i64) {
+        self.turn.point(p, 16, self.whole.0, self.whole.1)
+    }
+
+    /// A pixel of the picture in the buffer.
+    pub fn pixel(&self, p: (i64, i64)) -> (i64, i64) {
+        self.turn.pixel(p, self.whole.0, self.whole.1)
+    }
+
+    /// A rectangle of the picture (left, top, right, bottom) in the
+    /// buffer.
+    pub fn edges(&self, r: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        self.turn.edges(r, self.whole.0, self.whole.1)
+    }
+
+    /// A way on the picture as it lies in the buffer.
+    pub fn way(&self, v: (i64, i64)) -> (i64, i64) {
+        self.turn.way(v)
+    }
 }
 
 /// A label's picture, upright: `w` x `h` bytes, row by row, 0 where it is
@@ -1703,7 +1949,8 @@ pub fn label_lumas(text: [u8; 3], halo: [u8; 3]) -> [u8; 256] {
 
 /// Stamp `s` on `out`, only inside `clip` (left, top, right, bottom, in
 /// pixels), its anchor at `at` (1/16 pixels), its rows running along `way`
-/// (65536 long; x right, y down): its luma through `lumas`, and the
+/// (65536 long; x right, y down), all three in the buffer's frame
+/// (`Surface::edges`, `point` and `way` where the picture lies turned): its luma through `lumas`, and the
 /// chroma pair `pair` for each two by two block whose middle it covers.
 /// Nearest sample, in integers: each output pixel samples the stamp at
 ///   anchor + ((p - at) . way, (p - at) . way turned a quarter clockwise)
@@ -1719,7 +1966,8 @@ pub fn stamp(
     lumas: &[u8; 256],
     pair: [u8; 2],
 ) {
-    let (w, h) = (i64::from(out.size.0), i64::from(out.size.1));
+    let bounds = out.bounds();
+    let (w, h) = (i64::from(bounds.0), i64::from(bounds.1));
     let (cl, ct) = (clip.0.max(0), clip.1.max(0));
     let (cr, cb) = (clip.2.min(w), clip.3.min(h));
     if cl >= cr || ct >= cb || s.w == 0 || s.h == 0 || s.px.len() < s.w * s.h {

@@ -30,6 +30,11 @@ impl DrawnRoute<'_> {
         self.kept.partition_point(|&i| i < step)
     }
 
+    /// The points drawn and, for each, its index in the whole route.
+    pub(crate) fn of<'a>(points: &'a [(i64, i64)], kept: &'a [usize]) -> DrawnRoute<'a> {
+        DrawnRoute { points, kept }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test<'a>(points: &'a [(i64, i64)], kept: &'a [usize]) -> DrawnRoute<'a> {
         DrawnRoute { points, kept }
@@ -41,6 +46,7 @@ pub type CameraMarks = Arc<[(i64, i64)]>;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use lehu_core::rotate::Rotate;
 use lehu_drm::{Canvas, Display, Show};
 
 use crate::drive::{Camera, Drive, Hold, NEAR_TURN_M, SpeedZoom, Steer};
@@ -98,6 +104,12 @@ pub enum Marker {
 pub(crate) struct Progress {
     step: usize,
     at: (i64, i64),
+}
+
+impl Progress {
+    pub(crate) fn new(step: usize, at: (i64, i64)) -> Self {
+        Self { step, at }
+    }
 }
 
 struct Inner {
@@ -312,6 +324,9 @@ impl Viewer {
                 h.set_full_range(full);
             }
             let mut tiles = Tiles::new(set, night, hw);
+            // A panel on its side: the tiles kept turned, as the canvases
+            // lie in their buffers.
+            tiles.set_turn(display.rotation());
             match test.as_str() {
                 "full" => tiles.set_test_tile(Some(true)),
                 "limited" => tiles.set_test_tile(Some(false)),
@@ -1569,7 +1584,6 @@ fn run(
                 let w = h.layout.window(&want, panel)?;
                 let canvas = &mut canvases[i];
                 let (pitch, chroma) = (canvas.pitch(), canvas.chroma_offset());
-                let size = (canvas.width(), canvas.height());
                 if let Some(old) = h.marker {
                     // To even pixels, as the tiles are put back.
                     let rect = marker_rect(&h.layout, old);
@@ -1581,16 +1595,7 @@ fn run(
                     );
                     tiles.compose_rect(&h.layout, canvas.pixels(), pitch, chroma, rect);
                     if let Some(line) = drawn_route {
-                        draw_route(
-                            canvas.pixels(),
-                            pitch,
-                            chroma,
-                            size,
-                            &h.layout,
-                            rect,
-                            line,
-                            progress,
-                        );
+                        draw_route(&mut surface(canvas), &h.layout, rect, line, progress);
                     }
                     if let Some(n) = names.as_mut() {
                         draw_names(n, &mut surface(canvas), &h.layout, rect, tiles.night());
@@ -1599,7 +1604,7 @@ fn run(
                         draw_cameras(&mut surface(canvas), &h.layout, rect, c);
                     }
                 }
-                draw_marker(canvas.pixels(), pitch, chroma, size, &h.layout, baked);
+                draw_marker(&mut surface(canvas), &h.layout, baked);
                 held[i] = Some(Held {
                     layout: h.layout,
                     marker: baked,
@@ -2281,18 +2286,11 @@ impl UpStats {
 }
 
 /// The marker on a canvas: the dot, or the arrow along its heading.
-fn draw_marker(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
-    layout: &Layout,
-    marker: Option<Marker>,
-) {
+fn draw_marker(out: &mut Surface<'_>, layout: &Layout, marker: Option<Marker>) {
     match marker {
-        Some(Marker::Dot(x, y)) => nv12::dot(dst, pitch, chroma, size, layout.pixel((x, y))),
+        Some(Marker::Dot(x, y)) => nv12::marker_on(out, layout.pixel((x, y)), None),
         Some(Marker::Arrow(x, y, heading)) => {
-            nv12::arrow(dst, pitch, chroma, size, layout.pixel((x, y)), heading);
+            nv12::marker_on(out, layout.pixel((x, y)), Some(heading));
         }
         None => {}
     }
@@ -2331,6 +2329,33 @@ const STILL_EVERY: u32 = 4;
 /// turning one takes on the board, and the refresh it waits for.
 const SOON_MS: u64 = 60;
 
+/// A heading-up frame for a panel with the marker drawn in (no plane
+/// for it), as the viewer turns it, for the pictures made without a
+/// display (`crate::offscreen`).
+pub(crate) struct UpFrame {
+    /// The frame's size.
+    pub size: (u32, u32),
+    /// Where the panel's window sits on it as drawn.
+    pub window: (u32, u32),
+    /// The anchor: where the view's point goes.
+    pub anchor: (i64, i64),
+    /// The first row drawn.
+    pub top: u32,
+}
+
+impl UpFrame {
+    pub(crate) fn of(panel: (u32, u32)) -> Self {
+        let size = (panel.0 + 2 * UP_SIDE, panel.1 + UP_ROOM);
+        let window = (UP_SIDE, size.1 - panel.1 - UP_BACK);
+        Self {
+            size,
+            window,
+            anchor: anchor_on(panel, window),
+            top: window.1,
+        }
+    }
+}
+
 /// The anchor on a frame whose window is at `window`.
 fn anchor_on(panel: (u32, u32), window: (u32, u32)) -> (i64, i64) {
     let a = panel_anchor(panel);
@@ -2345,7 +2370,7 @@ fn panel_anchor(panel: (u32, u32)) -> (i64, i64) {
 }
 
 /// The way up, 65536 long.
-fn unit_up(up: (i32, i32)) -> (i64, i64) {
+pub(crate) fn unit_up(up: (i32, i32)) -> (i64, i64) {
     let len = f64::from(up.0).hypot(f64::from(up.1)).max(1.0);
     (
         (f64::from(up.0) / len * 65536.0) as i64,
@@ -2417,8 +2442,7 @@ impl UpHeld {
     /// Where the panel's window for `view`, `h` up, sits on this frame
     /// (`size`): when the frame is turned near enough that way and the
     /// window lies inside what it has drawn.
-    #[cfg(test)]
-    fn window(
+    pub(crate) fn window(
         &self,
         view: &View,
         h: (i64, i64),
@@ -2460,14 +2484,18 @@ impl UpHeld {
     }
 }
 
-/// A canvas to draw on.
+/// A canvas to draw on: turned in its buffer where the display's
+/// screens are.
 fn surface(c: &mut Canvas) -> Surface<'_> {
     let (pitch, chroma, size) = (c.pitch(), c.chroma_offset(), (c.width(), c.height()));
+    let turn = c.rotation();
     Surface {
         pixels: c.pixels(),
         pitch,
         chroma,
         size,
+        turn,
+        whole: size,
     }
 }
 
@@ -2475,6 +2503,13 @@ fn surface(c: &mut Canvas) -> Surface<'_> {
 /// the tiles turned so that `h` points up, the view's point at `anchor`;
 /// then the route, the names over it, and the marker (if it is to be
 /// drawn in), turned the same way. What the frame then holds.
+///
+/// All of it as the user sees the frame. Where it lies turned in its
+/// buffer (`Surface::turn`, a panel on its side) the buffer's rows are
+/// made as they lie, in the one pass: a pixel right in the buffer is a
+/// pixel up or down to the user, so the step along a buffer row is the
+/// frame's step down or up, and the tiles are sampled along that; the
+/// same samples as the upright frame's, each where the turn puts it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_up(
     tiles: &mut Tiles,
@@ -2529,26 +2564,38 @@ pub(crate) fn render_up(
     let ty1 = ys.max().unwrap_or(0).div_euclid(tile);
     let (cols, rows) = ((tx1 - tx0 + 1) as usize, (ty1 - ty0 + 1) as usize);
     {
+        // The part drawn as it lies in the buffer, the anchor's pixel
+        // there, and the map's steps along the buffer's rows and down
+        // them: the frame's own, or turned with it.
+        let (bl, bt, br, bb) = out.edges((l, t, r, ht));
+        let b_anchor = out.pixel(anchor);
+        let (b_across, b_down) = match out.turn {
+            Rotate::None => (across, down),
+            Rotate::Right => ((-down.0, -down.1), across),
+            Rotate::Left => (down, (-across.0, -across.1)),
+        };
         let clock = Instant::now();
         let swaps = tiles.swaps;
-        let grid = tiles.grid_for(view.zoom, (tx0, ty0), cols, rows, across);
+        let grid = tiles.grid_for(view.zoom, (tx0, ty0), cols, rows, b_across);
         cost.swapped = u32::from(grid.swapped);
         cost.tiles = clock.elapsed();
         let clock = Instant::now();
         let origin = (p.0 - tx0 * tile, p.1 - ty0 * tile);
-        // From row `top`: its luma, and its chroma's place from there.
-        let skip = top as usize * pitch + sides as usize;
+        // From the part's first row: its luma, and its chroma's place
+        // from there.
+        let skip = bt as usize * pitch + bl as usize;
         nv12::rotate_with(
             &grid,
             &mut out.pixels[skip..],
             pitch,
-            chroma - (top as usize / 2) * pitch,
-            (size.0 - 2 * sides, size.1 - top),
+            chroma - (bt as usize / 2) * pitch,
+            ((br - bl) as u32, (bb - bt) as u32),
             origin,
-            (anchor.0 - l, anchor.1 - t),
-            across,
-            down,
+            (b_anchor.0 - bl, b_anchor.1 - bt),
+            b_across,
+            b_down,
             colour,
+            out.turn,
         );
         cost.rotate = clock.elapsed();
         cost.swaps = tiles.swaps - swaps;
@@ -2557,16 +2604,7 @@ pub(crate) fn render_up(
     if let Some(line) = route {
         let points: Vec<(i64, i64)> = line.points.iter().map(|&q| held.sixteenth(q)).collect();
         let split = progress.map(|q| (line.step(q.step), held.sixteenth(q.at)));
-        draw_split(
-            out.pixels,
-            pitch,
-            chroma,
-            size,
-            (l, t, r, ht),
-            &points,
-            split,
-            shrink,
-        );
+        draw_split(out, (l, t, r, ht), &points, split, shrink);
     }
     // The part drawn, on the map, in world pixels.
     let area = {
@@ -2600,18 +2638,15 @@ pub(crate) fn render_up(
     match marker {
         Some(Marker::Dot(x, y)) => {
             let at = held.sixteenth((x, y));
-            nv12::dot(out.pixels, pitch, chroma, size, (at.0 >> 4, at.1 >> 4));
+            nv12::marker_on(out, (at.0 >> 4, at.1 >> 4), None);
         }
         Some(Marker::Arrow(x, y, m)) => {
             let at = held.sixteenth((x, y));
             let turned = held.turn((i64::from(m.0), i64::from(m.1)));
-            nv12::arrow(
-                out.pixels,
-                pitch,
-                chroma,
-                size,
+            nv12::marker_on(
+                out,
                 (at.0 >> 4, at.1 >> 4),
-                (turned.0 as i32, turned.1 as i32),
+                Some((turned.0 as i32, turned.1 as i32)),
             );
         }
         None => {}
@@ -2622,12 +2657,8 @@ pub(crate) fn render_up(
 
 /// The route on a canvas, only inside `clip` (its pixels), grey up to
 /// `progress`.
-#[allow(clippy::too_many_arguments)]
 fn draw_route(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
+    out: &mut Surface<'_>,
     layout: &Layout,
     clip: (i64, i64, i64, i64),
     line: DrawnRoute<'_>,
@@ -2635,22 +2666,30 @@ fn draw_route(
 ) {
     let points: Vec<(i64, i64)> = line.points.iter().map(|&p| layout.sixteenth(p)).collect();
     let split = progress.map(|p| (line.step(p.step), layout.sixteenth(p.at)));
-    draw_split(dst, pitch, chroma, size, clip, &points, split, 1);
+    draw_split(out, clip, &points, split, 1);
 }
 
-/// The route's points (1/16 px of the canvas), grey behind the split: the
-/// points before `step`, then `at`.
-#[allow(clippy::too_many_arguments)]
+/// The route's points (1/16 px of the picture), grey behind the split:
+/// the points before `step`, then `at`. Only inside `clip`. The line is
+/// drawn where it lies in the buffer, along the buffer's rows: its
+/// points and the clip put there first.
 fn draw_split(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
+    out: &mut Surface<'_>,
     clip: (i64, i64, i64, i64),
     points: &[(i64, i64)],
     split: Option<(usize, (i64, i64))>,
     shrink: i64,
 ) {
+    let (size, clip) = (out.bounds(), out.edges(clip));
+    let turned: Vec<(i64, i64)>;
+    let points = if out.turn.turned() {
+        turned = points.iter().map(|&p| out.point(p)).collect();
+        &turned[..]
+    } else {
+        points
+    };
+    let split = split.map(|(step, at)| (step, out.point(at)));
+    let (dst, pitch, chroma) = (&mut *out.pixels, out.pitch, out.chroma);
     match split {
         Some((step, at)) if 0 < step && step < points.len() => {
             let mut behind = points[..step].to_vec();
@@ -2740,13 +2779,10 @@ fn signs(
             continue;
         }
         let at = place(c);
+        let (bounds, edges) = (out.bounds(), out.edges(clip));
+        let at = out.pixel((at.0 >> 4, at.1 >> 4));
         nv12::camera_sign(
-            out.pixels,
-            out.pitch,
-            out.chroma,
-            out.size,
-            clip,
-            (at.0 >> 4, at.1 >> 4),
+            out.pixels, out.pitch, out.chroma, bounds, edges, at, out.turn,
         );
     }
 }
@@ -2777,39 +2813,51 @@ fn compose_free(
     progress: Option<Progress>,
 ) -> Option<usize> {
     let index = (0..canvases.len()).find(|i| !recent.contains(&Some(*i)))?;
-    let canvas = &mut canvases[index];
-    let (pitch, chroma) = (canvas.pitch(), canvas.chroma_offset());
-    let size = (canvas.width(), canvas.height());
     held[index] = None;
-    tiles.compose(layout, canvas.pixels(), pitch, chroma);
-    if let Some(line) = route {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_route(
-            canvas.pixels(),
-            pitch,
-            chroma,
-            size,
-            layout,
-            whole,
-            line,
-            progress,
-        );
-    }
-    if let Some(n) = names {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_names(n, &mut surface(canvas), layout, whole, tiles.night());
-    }
-    if let Some(c) = cameras {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_cameras(&mut surface(canvas), layout, whole, c);
-    }
-    draw_marker(canvas.pixels(), pitch, chroma, size, layout, position);
+    let out = &mut surface(&mut canvases[index]);
+    render_north(
+        tiles, names, out, layout, position, route, cameras, progress,
+    );
     held[index] = Some(Held {
         layout: *layout,
         marker: position,
         progress,
     });
     Some(index)
+}
+
+/// A north-up canvas of `layout` on `out`, which is its size: the tiles,
+/// then the route, the names, the speed cameras and the marker over them.
+/// Where the canvas lies turned in its buffer (a panel on its side) each
+/// is put where it lies there: the tiles are kept turned, so a tile's row
+/// is still a copy. What the tiles alone took.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_north(
+    tiles: &mut Tiles,
+    names: Option<&mut Names>,
+    out: &mut Surface<'_>,
+    layout: &Layout,
+    position: Option<Marker>,
+    route: Option<DrawnRoute<'_>>,
+    cameras: Option<&[(i64, i64)]>,
+    progress: Option<Progress>,
+) -> Duration {
+    let size = out.size;
+    let whole = (0, 0, i64::from(size.0), i64::from(size.1));
+    let started = Instant::now();
+    tiles.compose(layout, out.pixels, out.pitch, out.chroma);
+    let composed = started.elapsed();
+    if let Some(line) = route {
+        draw_route(out, layout, whole, line, progress);
+    }
+    if let Some(n) = names {
+        draw_names(n, out, layout, whole, tiles.night());
+    }
+    if let Some(c) = cameras {
+        draw_cameras(out, layout, whole, c);
+    }
+    draw_marker(out, layout, position);
+    composed
 }
 
 #[cfg(test)]

@@ -503,12 +503,6 @@ impl Names {
         })
     }
 
-    /// Draw the names of `zoom` that show in `area` (world pixels) on
-    /// `out`, only inside `clip` (its pixels): each where `place` puts it
-    /// (world pixels to 1/16 pixels of `out`), a street along its way as
-    /// `turn` lies it on `out` (65536 long), the right way up; a place
-    /// level. In the night's colours when `night`.
-    #[allow(clippy::too_many_arguments)]
     /// The names that can show in `area` (world pixels) of `zoom` made
     /// ready for a frame to come: their blocks read, and up to `most` of
     /// their pictures laid out. True when something was done; false when
@@ -534,6 +528,13 @@ impl Names {
         done > 0
     }
 
+    /// Draw the names of `zoom` that show in `area` (world pixels) on
+    /// `out`, only inside `clip` (its pixels): each where `place` puts it
+    /// (world pixels to 1/16 pixels of `out`), a street along its way as
+    /// `turn` lies it on `out` (65536 long), the right way up; a place
+    /// level. In the night's colours when `night`. All as the user sees
+    /// the picture: where it lies turned in its buffer, the names are
+    /// stamped turned with it.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -567,7 +568,12 @@ impl Names {
             };
             let ink = &self.inks[ink + 2 * usize::from(night)];
             let sprite = self.glyphs.sprite(&label.text, label.size);
-            nv12::stamp(out, clip, &sprite.stamp(), at, way, &ink.lumas, ink.pair);
+            // Where it lies in the buffer and which way round: the
+            // picture's own, or turned with it for a panel on its side.
+            // The name is laid out upright once and stamped along its way
+            // there, as it is along any street's.
+            let (edges, at, way) = (out.edges(clip), out.point(at), out.way(way));
+            nv12::stamp(out, edges, &sprite.stamp(), at, way, &ink.lumas, ink.pair);
             self.drawn += 1;
         }
     }
@@ -764,6 +770,8 @@ mod tests {
         let (w, h) = (400usize, 400usize);
         let mut buf = vec![50u8; w * h * 3 / 2];
         let mut out = Surface {
+            turn: lehu_core::rotate::Rotate::None,
+            whole: (0, 0),
             pixels: &mut buf,
             pitch: w,
             chroma: w * h,

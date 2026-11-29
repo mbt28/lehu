@@ -6,9 +6,16 @@
 //! own format: what the video engine decodes JPEG into, and a byte and a
 //! half a pixel, against two in RGB565. The engine decodes when there is
 //! one; a tile it refuses, and every tile without it, decodes in software.
+//!
+//! For a panel on its side (`Tiles::set_turn`) every tile is kept turned
+//! a quarter, as the panel scans it, turned once when it is decoded: a
+//! canvas is then composed from the tiles as on any panel, a row a copy,
+//! and a frame turned from them at the cost of the same angle there.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+use lehu_core::rotate::Rotate;
 
 use crate::hw::{HwError, HwJpeg};
 use crate::nv12;
@@ -61,13 +68,14 @@ type Key = (u8, i64, i64);
 struct Entry {
     key: Key,
     used: u64,
-    /// The tile, NV12; None where the set has none (or it would not
-    /// decode): not looked for again.
+    /// The tile, NV12, turned as the panel lies (`Tiles::turn`); None
+    /// where the set has none (or it would not decode): not looked for
+    /// again.
     pixels: Option<Box<[u8]>>,
     /// How many times enlarged: 0 for a tile of the set.
     soft: u8,
-    /// The tile again, its rows and columns swapped (`nv12::swap_tile`),
-    /// while turned frames want it.
+    /// The tile as kept again, its rows and columns swapped
+    /// (`nv12::swap_tile`), while turned frames want it.
     swapped: Option<Box<[u8]>>,
 }
 
@@ -81,6 +89,9 @@ pub struct Tiles {
     /// night set.
     lut: Option<nv12::Night>,
     hw: Option<HwJpeg>,
+    /// How the panel's pictures lie in their buffers: every tile is kept
+    /// turned so, and a canvas or a frame made of them lies so.
+    turn: Rotate,
     entries: Vec<Entry>,
     /// The buffers of tiles let go, for the next decoded: a tile's 96 KiB
     /// is above the allocator's mmap threshold, so a fresh one costs a
@@ -122,6 +133,7 @@ impl Tiles {
             night: false,
             lut: None,
             hw,
+            turn: Rotate::None,
             entries: Vec::with_capacity(CACHED + MISSING),
             spare: Vec::new(),
             clock: 0,
@@ -139,6 +151,31 @@ impl Tiles {
             depth: 0,
             test_tile: None,
         }
+    }
+
+    /// The pictures made from the tiles lie turned by `turn` in their
+    /// buffers (a panel on its side): the tiles are kept turned from now
+    /// on, those kept already let go.
+    pub fn set_turn(&mut self, turn: Rotate) {
+        if turn != self.turn {
+            self.turn = turn;
+            self.entries.clear();
+        }
+        if let Some(hw) = self.hw.as_mut() {
+            hw.set_turn(turn);
+        }
+    }
+
+    /// A tile decoded upright, as it is kept: turned for a panel on its
+    /// side, into another buffer.
+    fn as_kept(&mut self, upright: Box<[u8]>) -> Box<[u8]> {
+        if !self.turn.turned() {
+            return upright;
+        }
+        let mut out = self.buffer();
+        nv12::turn_tile(&upright, &mut out, self.turn);
+        self.spared(upright);
+        out
     }
 
     /// Every tile the test picture (`LEHU_RANGE_TEST`), full range or
@@ -232,7 +269,7 @@ impl Tiles {
         if let Some(full) = self.test_tile {
             let mut out = self.buffer();
             nv12::test_picture(&mut out, SIDE, full);
-            return Some((out, 0));
+            return Some((self.as_kept(out), 0));
         }
         match self.set.read(z, x, y, &mut self.path, &mut self.file) {
             Ok(true) => {}
@@ -276,7 +313,7 @@ impl Tiles {
         if let Some(lut) = &self.lut {
             lut.apply(&mut out, SIDE);
         }
-        Some((out, 0))
+        Some((self.as_kept(out), 0))
     }
 
     /// A tile's buffer: one let go, else a fresh one. Every byte is written
@@ -329,7 +366,9 @@ impl Tiles {
         }
         let mut out = self.buffer();
         let src = self.entries[i].pixels.as_deref()?;
-        let quarter = ((x & 1) as usize, (y & 1) as usize);
+        // The quarter as the tile is kept: turned with it.
+        let q = self.turn.pixel((x & 1, y & 1), 2, 2);
+        let quarter = (q.0 as usize, q.1 as usize);
         nv12::enlarge_quarter(src, SIDE, quarter, &mut out);
         self.enlarged += 1;
         Some((out, soft))
@@ -362,11 +401,19 @@ impl Tiles {
         // A canvas is north up: no frame is turned now.
         self.drop_swapped();
         let (luma, croma) = dst.split_at_mut(chroma.min(dst.len()));
+        let side = SIDE as u32;
         for (c, r) in order(layout) {
             let (x, y) = (layout.tx + i64::from(c), layout.ty + i64::from(r));
             let slot = inside(layout.zoom, x, y).then(|| self.slot((layout.zoom, x, y)));
             let pixels = slot.and_then(|i| self.entries[i].pixels.as_deref());
-            let x0 = c as usize * SIDE;
+            // Where the tile lies in the buffer: as on the canvas, or
+            // turned with it, the tile kept turned the same way.
+            let (x0, y0, _, _) = self.turn.to_panel(
+                (c * side, r * side, side, side),
+                layout.cols * side,
+                layout.rows * side,
+            );
+            let (x0, y0) = (x0 as usize, y0 as usize);
             let (tile_y, tile_c) = match pixels {
                 Some(p) => {
                     let (y, c) = p.split_at(SIDE * SIDE);
@@ -374,17 +421,8 @@ impl Tiles {
                 }
                 None => (None, None),
             };
-            let r = r as usize;
-            if !copy_rows(luma, pitch, x0, r * SIDE, SIDE, tile_y, &self.land_y)
-                || !copy_rows(
-                    croma,
-                    pitch,
-                    x0,
-                    r * SIDE / 2,
-                    SIDE / 2,
-                    tile_c,
-                    &self.land_c,
-                )
+            if !copy_rows(luma, pitch, x0, y0, SIDE, tile_y, &self.land_y)
+                || !copy_rows(croma, pitch, x0, y0 / 2, SIDE / 2, tile_c, &self.land_c)
             {
                 return;
             }
@@ -405,13 +443,20 @@ impl Tiles {
         rows: usize,
     ) -> nv12::Grid<'_> {
         let slots = self.held(zoom, (tx, ty), cols, rows);
-        self.upright(&slots, cols, rows)
+        self.laid_out(&slots, cols, rows, false)
     }
 
     /// `grid` for a frame whose pixels step `across` the tiles: laid out
     /// swapped, of swapped tiles, when the step runs down the tiles' rows
     /// more than along them. The picture is the same either way, the
     /// frame a third quicker turned (`nv12::block_for`).
+    ///
+    /// The tiles' rows are those of the tiles as they are kept: for a
+    /// panel on its side, turned, and `across` (a step of the buffer's
+    /// own rows on the map) is measured against them so. North up to the
+    /// user, the buffer's rows then run along the kept tiles' rows, as on
+    /// a panel the right way up; it is with east or west up that the
+    /// swapped tiles are wanted.
     ///
     /// A tile is swapped when a frame first wants it so (2.7 ms on the
     /// F1C200s), and a few ahead of that once the step is past 27 degrees
@@ -428,6 +473,7 @@ impl Tiles {
     ) -> nv12::Grid<'_> {
         let before = self.clock;
         let slots = self.held(zoom, (tx, ty), cols, rows);
+        let across = self.turn.way(across);
         let (along, down) = (across.0.abs(), across.1.abs());
         let (steep, near) = (down > along, 2 * down > along);
         if !near {
@@ -437,7 +483,7 @@ impl Tiles {
             {
                 self.drop_swapped();
             }
-            return self.upright(&slots, cols, rows);
+            return self.laid_out(&slots, cols, rows, false);
         }
         self.swap_wanted = Some(Instant::now());
         let mut left = if steep { usize::MAX } else { SWAPPED_AHEAD };
@@ -469,23 +515,10 @@ impl Tiles {
             kept -= 1;
         }
         if !steep {
-            return self.upright(&slots, cols, rows);
+            return self.laid_out(&slots, cols, rows, false);
         }
         self.swapped_frames += 1;
-        let (y, cb, cr) = self.land();
-        // Row by row of the swapped grid: `rows` across, `cols` down.
-        let tiles = (0..cols)
-            .flat_map(|c| (0..rows).map(move |r| r * cols + c))
-            .map(|at| slots[at].and_then(|i| self.entries[i].swapped.as_deref()))
-            .collect();
-        nv12::Grid {
-            tiles,
-            cols: rows,
-            rows: cols,
-            side: SIDE,
-            land: (y, cb, cr),
-            swapped: true,
-        }
+        self.laid_out(&slots, cols, rows, true)
     }
 
     /// Tile `key` swapped too, if frames wanted swapped tiles of late and
@@ -565,25 +598,58 @@ impl Tiles {
         slots
     }
 
-    /// The grid of the tiles in `slots`, as they are.
-    fn upright(&self, slots: &[Option<usize>], cols: usize, rows: usize) -> nv12::Grid<'_> {
+    /// The grid of the tiles in `slots` (`cols` x `rows` as the map
+    /// lies, row by row), laid out as the tiles are kept: turned with
+    /// them for a panel on its side, and with its rows and columns
+    /// swapped besides, of the swapped tiles, when `swapped`.
+    fn laid_out(
+        &self,
+        slots: &[Option<usize>],
+        cols: usize,
+        rows: usize,
+        swapped: bool,
+    ) -> nv12::Grid<'_> {
         let (y, cb, cr) = self.land();
+        // The grid as kept: turned, its sides change places.
+        let (kc, kr) = if self.turn.turned() {
+            (rows, cols)
+        } else {
+            (cols, rows)
+        };
+        // The tile at column x and row y of the kept grid, on the map.
+        let turn = self.turn;
+        let on_map = move |x: usize, y: usize| match turn {
+            Rotate::None => (x, y),
+            Rotate::Right => (y, rows - 1 - x),
+            Rotate::Left => (cols - 1 - y, x),
+        };
+        let (lc, lr) = if swapped { (kr, kc) } else { (kc, kr) };
+        let tiles = (0..lr)
+            .flat_map(|y| (0..lc).map(move |x| if swapped { (y, x) } else { (x, y) }))
+            .map(|(x, y)| on_map(x, y))
+            .map(|(c, r)| {
+                let e = &self.entries[slots[r * cols + c]?];
+                if swapped {
+                    e.swapped.as_deref()
+                } else {
+                    e.pixels.as_deref()
+                }
+            })
+            .collect();
         nv12::Grid {
-            tiles: slots
-                .iter()
-                .map(|s| s.and_then(|i| self.entries[i].pixels.as_deref()))
-                .collect(),
-            cols,
-            rows,
+            tiles,
+            cols: lc,
+            rows: lr,
             side: SIDE,
             land: (y, cb, cr),
-            swapped: false,
+            swapped,
+            turn,
         }
     }
 
     /// Compose only the part `(left, top, right, bottom)` of `layout`'s
-    /// canvas (its pixels; clipped to it, widened to even), as `compose`
-    /// does the whole: to take a marker off again.
+    /// canvas (its pixels as the user sees them; clipped to it, widened
+    /// to even), as `compose` does the whole: to take a marker off again.
     pub fn compose_rect(
         &mut self,
         layout: &Layout,
@@ -600,23 +666,32 @@ impl Tiles {
             return;
         }
         let (luma, croma) = dst.split_at_mut(chroma.min(dst.len()));
+        let tile = SIDE as u32;
         for r in (y0 / side)..=((y1 - 1) / side) {
             for c in (x0 / side)..=((x1 - 1) / side) {
                 let (tx, ty) = (layout.tx + c, layout.ty + r);
                 let slot = inside(layout.zoom, tx, ty).then(|| self.slot((layout.zoom, tx, ty)));
                 let pixels = slot.and_then(|i| self.entries[i].pixels.as_deref());
-                // The part of this tile inside the rectangle, in its pixels.
-                let (ax, bx) = (
-                    (x0 - c * side).max(0) as usize,
-                    (x1 - c * side).min(side) as usize,
+                // The part of this tile inside the rectangle, in its
+                // pixels: as the tile is kept, turned with the canvas.
+                let part = (
+                    (x0 - c * side).max(0),
+                    (y0 - r * side).max(0),
+                    (x1 - c * side).min(side),
+                    (y1 - r * side).min(side),
                 );
-                let (ay, by) = (
-                    (y0 - r * side).max(0) as usize,
-                    (y1 - r * side).min(side) as usize,
+                let (ax, ay, bx, by) = self.turn.edges(part, tile, tile);
+                let (ax, ay, bx, by) = (ax as usize, ay as usize, bx as usize, by as usize);
+                // And where the tile lies in the buffer.
+                let (ox, oy, _, _) = self.turn.to_panel(
+                    (c as u32 * tile, r as u32 * tile, tile, tile),
+                    layout.cols * tile,
+                    layout.rows * tile,
                 );
-                let at = |row: usize| row * pitch + c as usize * SIDE + ax;
+                let (ox, oy) = (ox as usize, oy as usize);
+                let at = |row: usize| row * pitch + ox + ax;
                 for y in ay..by {
-                    let o = at(r as usize * SIDE + y);
+                    let o = at(oy + y);
                     let Some(out) = luma.get_mut(o..o + (bx - ax)) else {
                         return;
                     };
@@ -626,7 +701,7 @@ impl Tiles {
                     }
                 }
                 for y in (ay / 2)..(by / 2) {
-                    let o = at(r as usize * SIDE / 2 + y);
+                    let o = at(oy / 2 + y);
                     let Some(out) = croma.get_mut(o..o + (bx - ax)) else {
                         return;
                     };

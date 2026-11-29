@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+lehu-core = { path = "../lehu-core" }
 lehu-drm = { path = "../lehu-drm" }
 lehu-image = { path = "../lehu-image" }
 libc = "0.2"

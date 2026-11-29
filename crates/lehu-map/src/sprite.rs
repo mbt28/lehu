@@ -11,7 +11,12 @@
 //! one. Else on the sprite plane: one ARGB8888 canvas holds the dot and the
 //! arrow in 64 directions, each drawn the first time it is wanted; the
 //! plane shows one cell of it.
+//!
+//! On a panel mounted on its side the canvases lie turned in their
+//! buffers, as the panel scans them: a cell is drawn turned when it is
+//! made (`draw`), and the display finds its place on the panel.
 
+use lehu_core::rotate::Rotate;
 use lehu_drm::{CURSOR_SIZE, Canvas, Display, Sprite};
 
 /// The arrow's directions, clockwise from up.
@@ -240,7 +245,8 @@ impl Sprites {
                         (cell / COLS) * SHEET.cell as usize,
                     );
                     let pitch = canvas.pitch();
-                    draw(canvas.pixels(), pitch, (x0, y0), &SHEET, cell, false);
+                    let lies = (canvas.rotation(), (canvas.width(), canvas.height()));
+                    draw(canvas.pixels(), pitch, (x0, y0), &SHEET, cell, false, lies);
                     drawn[cell] = true;
                 }
                 Sprite {
@@ -267,7 +273,8 @@ impl Sprites {
                             .unwrap_or(0);
                         let (canvas, holds) = &mut bufs[i];
                         let pitch = canvas.pitch();
-                        draw(canvas.pixels(), pitch, (0, 0), look, key.0, key.1);
+                        let lies = (canvas.rotation(), (canvas.width(), canvas.height()));
+                        draw(canvas.pixels(), pitch, (0, 0), look, key.0, key.1, lies);
                         *holds = Some(key);
                         i
                     }
@@ -298,6 +305,11 @@ impl Sprites {
 /// pixel for smooth edges (the one-colour cursor: covered by half or more);
 /// `night` picks its colour. The corners in floating point, the samples in
 /// integers (1/64 px): no FPU here.
+///
+/// `lies`: how the picture lies in `dst` and the whole picture's size, as
+/// the user sees it. (`x0`, `y0`) and the cell are the picture's; turned,
+/// each of its pixels is written where the turn puts it, so the cell
+/// stands upright on a panel on its side.
 fn draw(
     dst: &mut [u8],
     pitch: usize,
@@ -305,6 +317,7 @@ fn draw(
     look: &Look,
     cell: usize,
     night: bool,
+    (turn, whole): (Rotate, (u32, u32)),
 ) {
     let one = if night { ONE_NIGHT } else { ONE_DAY };
     const UNIT: f64 = 64.0;
@@ -374,9 +387,20 @@ fn draw(
                 [mix(2), mix(1), mix(0), ((out * 255 + 8) / 16) as u8]
             };
         }
-        let at = (y0 + y as usize) * pitch + x0 * 4;
-        if let Some(dst) = dst.get_mut(at..at + row.len()) {
-            dst.copy_from_slice(&row);
+        if !turn.turned() {
+            let at = (y0 + y as usize) * pitch + x0 * 4;
+            if let Some(dst) = dst.get_mut(at..at + row.len()) {
+                dst.copy_from_slice(&row);
+            }
+            continue;
+        }
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let on = ((x0 + x) as i64, y0 as i64 + i64::from(y));
+            let (bx, by) = turn.pixel(on, whole.0, whole.1);
+            let at = by as usize * pitch + bx as usize * 4;
+            if let Some(dst) = dst.get_mut(at..at + 4) {
+                dst.copy_from_slice(px);
+            }
         }
     }
 }
@@ -412,6 +436,40 @@ fn direction(hx: i64, hy: i64) -> usize {
 mod tests {
     use super::*;
 
+    /// A picture that lies as the user sees it.
+    const UP: (Rotate, (u32, u32)) = (Rotate::None, (0, 0));
+
+    #[test]
+    fn a_cell_is_drawn_turned_for_a_panel_on_its_side() {
+        // A sheet of two by two cells; the cell at (1, 0) holds an arrow
+        // that points up and to the right, the same from no side.
+        for look in [&SHEET, &SMALL, &LARGE] {
+            let size = look.cell as usize;
+            let (w, h) = (2 * size, 2 * size + 6);
+            let mut up = vec![0u8; w * h * 4];
+            draw(&mut up, w * 4, (size, 0), look, 5, false, UP);
+            let up = up.as_chunks::<4>().0;
+            assert!(up.iter().any(|p| p[3] != 0));
+            for turn in [Rotate::Right, Rotate::Left] {
+                // The buffer lies the other way round: h wide, w tall.
+                let mut px = vec![0u8; w * h * 4];
+                let whole = (w as u32, h as u32);
+                draw(&mut px, h * 4, (size, 0), look, 5, false, (turn, whole));
+                let px = px.as_chunks::<4>().0;
+                for y in 0..h {
+                    for x in 0..w {
+                        let (bx, by) = turn.pixel((x as i64, y as i64), whole.0, whole.1);
+                        assert_eq!(
+                            px[by as usize * h + bx as usize],
+                            up[y * w + x],
+                            "{turn:?} {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_arrow_points_the_nearest_way_of_64() {
         assert_eq!(direction(0, -1024), 0);
@@ -435,7 +493,7 @@ mod tests {
         let mut colours = std::collections::BTreeSet::new();
         for cell in 0..=DIRECTIONS {
             let mut px = vec![0u8; size * size * 4];
-            draw(&mut px, size * 4, (0, 0), &SMALL, cell, false);
+            draw(&mut px, size * 4, (0, 0), &SMALL, cell, false, UP);
             let mut opaque = 0;
             for p in px.as_chunks::<4>().0 {
                 // Premultiplied: no colour above its alpha.
@@ -458,7 +516,7 @@ mod tests {
         (0..=DIRECTIONS)
             .map(|cell| {
                 let mut px = vec![0u8; size * size * 4];
-                draw(&mut px, size * 4, (0, 0), look, cell, night);
+                draw(&mut px, size * 4, (0, 0), look, cell, night, UP);
                 let one = if night { ONE_NIGHT } else { ONE_DAY };
                 let colour = [one[2], one[1], one[0], 255];
                 let chunks = px.as_chunks::<4>().0;
