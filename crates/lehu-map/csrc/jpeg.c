@@ -110,6 +110,22 @@ static int open_device(const char *path)
 	return fd;
 }
 
+/* The CAPTURE queue has the format `fourcc`, for the OUTPUT format set. */
+static int has_format(int fd, uint32_t fourcc)
+{
+	struct v4l2_fmtdesc d;
+	for (uint32_t i = 0; i < 64; i++) {
+		memset(&d, 0, sizeof(d));
+		d.index = i;
+		d.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		if (xioctl(fd, VIDIOC_ENUM_FMT, &d) < 0)
+			return 0;
+		if (d.pixelformat == fourcc)
+			return 1;
+	}
+	return 0;
+}
+
 static int set_formats(struct lehu_jpeg *j, uint32_t max_input)
 {
 	struct v4l2_format f;
@@ -122,12 +138,16 @@ static int set_formats(struct lehu_jpeg *j, uint32_t max_input)
 	int r = xioctl(j->fd, VIDIOC_S_FMT, &f);
 	if (r < 0)
 		return r;
+	/* An engine that has plain rows as well as tiles (the F133) is asked
+	 * for the rows: they come in cached memory and are read where they
+	 * lie. One that has only tiles (the F1C200s) gives tiles. */
+	int rows = has_format(j->fd, V4L2_PIX_FMT_NV12);
 	memset(&f, 0, sizeof(f));
 	f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12_32L32;
 	f.fmt.pix.width = j->width;
 	f.fmt.pix.height = j->height;
-	r = xioctl(j->fd, VIDIOC_S_FMT, &f);
+	r = rows ? -1 : xioctl(j->fd, VIDIOC_S_FMT, &f);
 	if (r == 0 && f.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12_32L32) {
 		if (f.fmt.pix.width != j->width || f.fmt.pix.height != j->height)
 			return -EINVAL;
