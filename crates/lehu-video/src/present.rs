@@ -61,6 +61,8 @@ pub struct Presenter {
     /// The last shown pictures, in order; `ring_next` is the oldest.
     ring: [Option<usize>; HELD],
     ring_next: usize,
+    /// How much of the ring is in use, 2 or 3.
+    held: usize,
     pending: Option<usize>,
 }
 
@@ -72,11 +74,17 @@ impl Default for Presenter {
 
 impl Presenter {
     pub fn new() -> Self {
+        Self::holding(HELD)
+    }
+
+    /// Keeping the last `held` shown pictures, 2 or 3 (`decode.held-pictures`).
+    pub fn holding(held: usize) -> Self {
         Self {
             slots: [None; SLOTS],
             stale: [false; SLOTS],
             ring: [None; HELD],
             ring_next: 0,
+            held: held.clamp(2, HELD),
             pending: None,
         }
     }
@@ -107,7 +115,7 @@ impl Presenter {
     fn shown(&mut self, slot: usize, slots: Option<&mut dyn Slots>, counts: &Counts) {
         self.evict(slots);
         self.ring[self.ring_next] = Some(slot);
-        self.ring_next = (self.ring_next + 1) % HELD;
+        self.ring_next = (self.ring_next + 1) % self.held;
         counts.shown.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -276,6 +284,26 @@ mod tests {
             modifier: 0,
             crop: lehu_drm::Crop::default(),
         }
+    }
+
+    #[test]
+    fn where_two_are_held_the_third_frees_the_oldest() {
+        let screen = Script::new(&[Show::Shown]);
+        let mut slots = Fake::default();
+        let counts = Counts::default();
+        let mut p = Presenter::holding(2);
+        for i in 0..10 {
+            p.present(frame(i), &screen, &mut slots, &counts);
+            assert!(slots.held_count() <= 2, "{} held", slots.held_count());
+        }
+        assert_eq!(slots.held_count(), 2);
+        // Fewer than two is not taken: a picture on screen is never freed.
+        let mut p = Presenter::holding(0);
+        let mut slots = Fake::default();
+        for i in 0..5 {
+            p.present(frame(i), &screen, &mut slots, &counts);
+        }
+        assert_eq!(slots.held_count(), 2);
     }
 
     #[test]

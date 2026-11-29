@@ -162,6 +162,11 @@ write-retry-delay-ms = 2
 low-delay = true
 fast = true
 rendering-buffer = 5
+# The last pictures shown stay with the display, each a buffer of the
+# decoder's pool: 3 is safe on Allwinner's display engine, which says a
+# flip is done a frame early. 2 saves a buffer where the pool is short
+# (2.9 MB at 1600 x 600 turned), at the risk of a torn frame now and then.
+held-pictures = 3
 
 [camera]
 # Empty: the first V4L2 capture device found.

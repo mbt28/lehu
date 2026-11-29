@@ -88,6 +88,9 @@ pub struct Options {
     /// Where consumed units go back to, cleared, for the protocol to fill
     /// again; without it they are freed. Full: the unit is freed.
     pub recycle: Option<Arc<Queue<AccessUnit>>>,
+    /// The shown pictures kept from the decoder, 2 or 3
+    /// (`decode.held-pictures`).
+    pub held: usize,
 }
 
 /// Counts since `start`.
@@ -158,7 +161,7 @@ impl Decoder {
         let shared = Arc::new(Shared {
             display,
             input,
-            presenter: Mutex::new(Presenter::new()),
+            presenter: Mutex::new(Presenter::holding(options.held)),
             counts: Counts::default(),
             active: AtomicBool::new(true),
             failed: AtomicBool::new(false),

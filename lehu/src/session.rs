@@ -114,6 +114,7 @@ pub struct Driver {
     display: Option<Arc<Display>>,
     low_delay: bool,
     fast: bool,
+    held: usize,
     active: Option<Box<dyn Session>>,
     phase: Phase,
     /// How far the active session got: a CarPlay Ultra session that met
@@ -293,6 +294,7 @@ impl Driver {
             display,
             low_delay: settings.decode.low_delay,
             fast: settings.decode.fast,
+            held: settings.decode.held_pictures as usize,
             active: None,
             phase: Phase::Closed,
             reached: Phase::Closed,
@@ -1680,6 +1682,7 @@ impl Driver {
             fast: self.fast,
             keyframe,
             recycle: Some(Arc::clone(&self.ports.recycle)),
+            held: self.held,
         };
         match Decoder::start(codec, display, Arc::clone(&self.ports.video), options) {
             Ok(d) => {

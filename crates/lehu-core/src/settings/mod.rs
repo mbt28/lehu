@@ -270,6 +270,9 @@ pub struct Decode {
     pub low_delay: bool,
     pub fast: bool,
     pub rendering_buffer: u32,
+    /// How many shown pictures stay with the display before their buffer
+    /// goes back to the decoder: 3, or 2 where memory is short.
+    pub held_pictures: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +546,7 @@ impl Default for Decode {
             low_delay: true,
             fast: true,
             rendering_buffer: 5,
+            held_pictures: 3,
         }
     }
 }

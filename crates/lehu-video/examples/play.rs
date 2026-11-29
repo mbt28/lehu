@@ -6,7 +6,7 @@
 //! is; an MP4 after `ffmpeg -i in.mp4 -c:v copy -bsf:v h264_mp4toannexb
 //! out.h264`.
 //!
-//!     play FILE [--hevc] [--fps N] [--queue N]
+//!     play FILE [--hevc] [--fps N] [--queue N] [--hold 2|3]
 //!
 //! Needs the display (DRM master), so it runs on the board, as root or the
 //! lehu user. Prints the decoder's statistics lines and a summary.
@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     let mut hevc = false;
     let mut fps = 30u32;
     let mut queue = 16usize;
+    let mut held = 3usize;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
                     .unwrap_or(30)
                     .max(1)
             }
+            "--hold" => held = args.next().and_then(|v| v.parse().ok()).unwrap_or(3),
             "--queue" => {
                 queue = args
                     .next()
@@ -82,6 +84,7 @@ fn main() -> ExitCode {
             fast: true,
             keyframe: Some(Box::new(|| log::info!("play: a keyframe was asked for"))),
             recycle: None,
+            held,
         },
     ) {
         Ok(d) => d,
@@ -147,6 +150,6 @@ fn main() -> ExitCode {
 }
 
 fn usage(why: &str) -> ExitCode {
-    eprintln!("play: {why}\nusage: play FILE [--hevc] [--fps N] [--queue N]");
+    eprintln!("play: {why}\nusage: play FILE [--hevc] [--fps N] [--queue N] [--hold 2|3]");
     ExitCode::FAILURE
 }
