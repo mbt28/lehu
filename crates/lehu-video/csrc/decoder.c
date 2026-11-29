@@ -48,6 +48,11 @@ struct lehu_picture {
 	uint32_t pitches[4];
 	uint32_t offsets[4];
 	uint64_t modifier;
+	/* The picture inside the buffer; the buffer is width x height. */
+	int32_t src_x;
+	int32_t src_y;
+	int32_t src_w;
+	int32_t src_h;
 };
 
 typedef void (*lehu_picture_cb)(void *ctx, const struct lehu_picture *p);
@@ -211,6 +216,27 @@ static void hand_out(struct lehu_dec *d, lehu_picture_cb cb, void *cb_ctx)
 	p.fourcc = layer->format;
 	p.width = d->frame->width;
 	p.height = d->frame->height;
+	p.src_w = p.width;
+	p.src_h = p.height;
+	/*
+	 * A decoder that turns its pictures for a panel on its side (cedrus
+	 * with sunxi_cedrus.rotation=90) leaves the frame's size as the
+	 * stream's and makes its pool the turned coded size: 608 x 1600 for
+	 * a 1600 x 600 stream. The buffer then holds the picture turned a
+	 * quarter clockwise, the coded padding on its left.
+	 */
+	if (d->frame->hw_frames_ctx) {
+		const AVHWFramesContext *fc =
+			(const AVHWFramesContext *)d->frame->hw_frames_ctx->data;
+		int w = d->frame->width, h = d->frame->height;
+		if (fc->width >= h && fc->width < w && fc->height >= w) {
+			p.width = fc->width;
+			p.height = w;
+			p.src_x = fc->width - h;
+			p.src_w = h;
+			p.src_h = w;
+		}
+	}
 	p.planes = layer->nb_planes < 4 ? layer->nb_planes : 4;
 	if (p.planes < 1)
 		return;

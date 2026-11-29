@@ -923,6 +923,7 @@ impl Capture {
                 ],
                 plane_count: 2,
                 modifier: 0,
+                crop: lehu_drm::Crop::default(),
             };
             match self.display.show_camera(&frame) {
                 Show::Shown => {

@@ -22,7 +22,7 @@ mod real {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr::NonNull;
 
-    use lehu_drm::{Frame, MAX_PLANES, Plane};
+    use lehu_drm::{Crop, Frame, MAX_PLANES, Plane};
 
     use super::Slots;
 
@@ -37,6 +37,10 @@ mod real {
         pitches: [u32; 4],
         offsets: [u32; 4],
         modifier: u64,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
     }
 
     impl Picture {
@@ -59,6 +63,12 @@ mod real {
                 planes,
                 plane_count: count,
                 modifier: self.modifier,
+                crop: Crop {
+                    x: u32::try_from(self.src_x).unwrap_or(0),
+                    y: u32::try_from(self.src_y).unwrap_or(0),
+                    width: u32::try_from(self.src_w).unwrap_or(0),
+                    height: u32::try_from(self.src_h).unwrap_or(0),
+                },
             }
         }
     }

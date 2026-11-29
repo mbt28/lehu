@@ -248,6 +248,9 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         .as_ref()
         .map_or(lehu_core::rotate::Rotate::None, |d| d.rotation());
     input_config.rotate = rotate;
+    if rotate != lehu_core::rotate::Rotate::None {
+        lehu_video::h264_only();
+    }
     let has_pointer = display.as_ref().is_some_and(|d| d.has_cursor_plane());
     input_config.mouse &= has_pointer;
     let mut camera_key = settings.camera.key;

@@ -274,6 +274,7 @@ mod tests {
             planes,
             plane_count: 1,
             modifier: 0,
+            crop: lehu_drm::Crop::default(),
         }
     }
 

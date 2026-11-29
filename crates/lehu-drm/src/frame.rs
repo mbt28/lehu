@@ -27,8 +27,17 @@ pub struct Plane {
     pub offset: u32,
 }
 
-/// A picture to put on the video plane. The whole buffer is shown, scaled to
-/// the panel by the display engine.
+/// The part of a buffer that is the picture. All zero is the whole buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A picture to put on the video plane: the buffer, or the part of it
+/// `crop` names, scaled to the panel by the display engine.
 ///
 /// The dma-bufs belong to their owner (the decoder's pool, the camera): they
 /// are never closed here, and the owner keeps them open and unchanged while
@@ -48,6 +57,9 @@ pub struct Frame {
     /// The format modifier, the same for every plane: linear is 0, cedrus
     /// pictures carry `ALLWINNER_TILED`.
     pub modifier: u64,
+    /// Where the picture lies in the buffer: a decoder that turns its
+    /// pictures for a panel on its side leaves its padding beside them.
+    pub crop: Crop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +73,8 @@ pub enum FrameError {
     /// A fourcc DRM does not know.
     Fourcc(u32),
     InvalidModifier,
+    /// The picture is not inside its buffer.
+    Crop,
 }
 
 impl fmt::Display for FrameError {
@@ -73,6 +87,7 @@ impl fmt::Display for FrameError {
             FrameError::TooLarge => write!(f, "larger than {MAX_SIDE} pixels a side"),
             FrameError::Fourcc(c) => write!(f, "unknown fourcc {c:#010x}"),
             FrameError::InvalidModifier => f.write_str("the modifier is DRM_FORMAT_MOD_INVALID"),
+            FrameError::Crop => f.write_str("the picture is not inside its buffer"),
         }
     }
 }
@@ -103,7 +118,29 @@ impl Frame {
         if self.modifier == MOD_INVALID {
             return Err(FrameError::InvalidModifier);
         }
+        let c = self.visible();
+        if c.width == 0
+            || c.height == 0
+            || c.x.saturating_add(c.width) > self.width
+            || c.y.saturating_add(c.height) > self.height
+        {
+            return Err(FrameError::Crop);
+        }
         Ok(())
+    }
+
+    /// The picture's place in the buffer: `crop`, or all of it.
+    pub fn visible(&self) -> Crop {
+        if self.crop == Crop::default() {
+            Crop {
+                x: 0,
+                y: 0,
+                width: self.width,
+                height: self.height,
+            }
+        } else {
+            self.crop
+        }
     }
 
     /// The planes in use; a count beyond the array is clamped, never indexed.
@@ -135,7 +172,36 @@ mod tests {
             planes,
             plane_count: 2,
             modifier: 0,
+            crop: Crop::default(),
         }
+    }
+
+    #[test]
+    fn a_turned_picture_lies_beside_its_padding() {
+        // 1600 x 600 turned by the decoder: a 608 x 1600 buffer, the
+        // picture from column 8.
+        let mut f = nv12();
+        f.width = 608;
+        f.height = 1600;
+        assert_eq!(
+            f.visible(),
+            Crop {
+                x: 0,
+                y: 0,
+                width: 608,
+                height: 1600
+            }
+        );
+        f.crop = Crop {
+            x: 8,
+            y: 0,
+            width: 600,
+            height: 1600,
+        };
+        assert_eq!(f.check(), Ok(()));
+        assert_eq!(f.visible().x, 8);
+        f.crop.x = 9;
+        assert_eq!(f.check(), Err(FrameError::Crop));
     }
 
     #[test]

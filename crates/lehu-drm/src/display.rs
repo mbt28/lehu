@@ -23,7 +23,7 @@ use lehu_core::rotate::Rotate;
 use crate::band::{self, Band, Rect};
 use crate::cache::{self, Entry, FbCache, Gem};
 use crate::error::Error;
-use crate::frame::{Frame, MAX_PLANES};
+use crate::frame::{Crop, Frame, MAX_PLANES};
 use crate::request::Request;
 
 /// Framebuffers kept at most; a pool is a dozen, the camera four.
@@ -1030,22 +1030,14 @@ impl Display {
         ALLOW_MODESET
     }
 
-    /// `plane` over the whole panel, showing `src_w` x `src_h` of `fb`.
-    fn add_plane_full(
-        &self,
-        req: &mut Request,
-        plane: u32,
-        p: &PlaneProps,
-        fb: u32,
-        src_w: u32,
-        src_h: u32,
-    ) {
+    /// `plane` over the whole panel, showing the part `src` of `fb`.
+    fn add_plane_full(&self, req: &mut Request, plane: u32, p: &PlaneProps, fb: u32, src: Crop) {
         req.add(plane, p.fb, u64::from(fb));
         req.add(plane, p.crtc, u64::from(self.crtc));
-        req.add(plane, p.src_x, 0);
-        req.add(plane, p.src_y, 0);
-        req.add(plane, p.src_w, u64::from(src_w) << 16);
-        req.add(plane, p.src_h, u64::from(src_h) << 16);
+        req.add(plane, p.src_x, u64::from(src.x) << 16);
+        req.add(plane, p.src_y, u64::from(src.y) << 16);
+        req.add(plane, p.src_w, u64::from(src.width) << 16);
+        req.add(plane, p.src_h, u64::from(src.height) << 16);
         req.add(plane, p.crtc_x, 0);
         req.add(plane, p.crtc_y, 0);
         req.add(plane, p.crtc_w, u64::from(self.width));
@@ -1217,8 +1209,12 @@ impl Display {
                     self.video_plane,
                     &self.video_props,
                     pfb,
-                    self.width,
-                    self.height,
+                    Crop {
+                        x: 0,
+                        y: 0,
+                        width: self.width,
+                        height: self.height,
+                    },
                 );
                 match self.commit(st, flags) {
                     Ok(()) => shown = true,
@@ -1403,8 +1399,7 @@ impl Display {
             self.video_plane,
             &self.video_props,
             fb,
-            frame.width,
-            frame.height,
+            frame.visible(),
         );
         // Non-blocking, so the decode thread never parks on the vblank.
         // Only the first (modeset) commit and failures other than EBUSY
