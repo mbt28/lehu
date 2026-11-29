@@ -26,7 +26,8 @@ codec = "auto"
 # buffer for 90, and at (Y, W - 1 - X) for 270, the opposite turn. Set by
 # the image, not on the screens. A touchscreen that reports in the
 # panel's frame is turned too; one that reports as the screens lie is not.
-# Turned, there is no map and no mouse pointer yet.
+# The map is drawn turned the same way, on the video plane, and the mouse
+# pointer on the cursor plane where the display has one.
 rotate = 0
 # day, night, or auto. Auto follows the sun where the head unit is (the
 # map's position: a drive, map.fake-position, else where the map was left)

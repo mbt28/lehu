@@ -758,8 +758,7 @@ impl AppHost {
             return false;
         };
         if !display.has_map() {
-            // One plane, and the screens have it; or the screens are
-            // turned on the panel, and the map is not yet.
+            // One plane, and the screens have it.
             self.map_note = "This display cannot show the map".into();
             return false;
         }

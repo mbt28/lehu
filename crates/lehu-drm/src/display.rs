@@ -1796,16 +1796,17 @@ impl Display {
     }
 
     /// There is a cursor plane (refused or not): without taking the lock.
-    /// The mouse pointer is shown on it. Not where the screens are
-    /// turned: the cursor's picture and place are the panel's.
+    /// The mouse pointer is shown on it; where the screens are turned,
+    /// its picture is drawn turned and its place found on the panel.
     pub fn has_cursor_plane(&self) -> bool {
-        self.cursor_plane.is_some() && !self.rotate.turned()
+        self.cursor_plane.is_some()
     }
 
-    /// A map can be shown under the screens: there is a plane for it, and
-    /// the screens are not turned (its canvases are the panel's way up).
+    /// A map can be shown under the screens: there is a plane for it.
+    /// Where the screens are turned its canvases are the panel's way
+    /// round and the map draws itself turned into them (`Canvas`).
     pub fn has_map(&self) -> bool {
-        self.has_video() && !self.rotate.turned()
+        self.has_video()
     }
 
     /// The map's marker may use the cursor plane: there is one, the driver

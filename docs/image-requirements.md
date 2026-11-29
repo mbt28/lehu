@@ -29,8 +29,14 @@ packaging in [packaging/](../packaging) sets all of this up.
   screens lie (0..1599 by 0..599) is taken as it comes. `touch.swap-xy`
   and `touch.invert-*` apply first, for anything else. The phone's picture is asked for at the turned size and shown on
   the video plane as it comes: turning that plane is the system's part.
-  The map and the mouse pointer are not offered on turned screens yet,
-  and a plane for the screens that takes only YUV is not turned.
+  The map is drawn turned as the screens are, on the video plane, which
+  must take an NV12 buffer of the panel's own way round (600 wide for a
+  600 × 1600 mode) and, on a wide panel, show it on a part of the panel
+  only (600 × 1160 at the top left for `rotate = 90`, the map's part
+  beside the side panel). The map's marker and the mouse pointer are
+  drawn turned for a sprite or cursor plane where there is one; without,
+  the marker is drawn into the map and there is no mouse pointer. A
+  plane for the screens that takes only YUV is not turned.
 
 ## Libraries and services
 

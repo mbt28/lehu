@@ -651,6 +651,38 @@ for half a minute or is shown north up. While it turns, the SD
 card is not read: the tiles are kept decoded, 96 of them, and the card is
 read only for a tile that is not among them.
 
+On a panel mounted on its side (`display.rotate`, 90 or 270) the display
+cannot turn the map either, so the map draws itself turned, as the
+screens do: its canvases are buffers the panel's way round (the 1160 x 600
+the map has on a 1600 x 600 layout is a buffer 600 wide and 1160 tall),
+and every picture is made in them as it lies, in the one pass that makes
+it anyway. Nothing is drawn upright first and turned after, and no frame
+costs a copy more than on a panel the right way up:
+
+- The tiles are kept turned a quarter, each turned once when it is
+  decoded (the cost of swapping one; from the video engine's cached
+  buffer it is the copy out, made turned). A north-up canvas is then
+  composed from them as on any panel, a row of a tile a copy.
+- A heading-up frame's rows are the buffer's: a step along one is a
+  step up or down to the user, and the tiles are sampled along that. So
+  the quarter turn is not a second pass but a different angle of the one
+  pass, and against the kept tiles it is the same angle as on an upright
+  panel: north up to the user runs along the kept tiles' rows (the quick
+  case), east or west up is turned from the swapped ones.
+- The route, the names, the speed cameras' signs and the marker are
+  drawn after the tiles where they lie in the buffer and which way round:
+  their places, their ways and their clip put there, then drawn along the
+  buffer's own rows. A name is laid out upright once, as ever, and stamped
+  along its way, which on a turned panel is a quarter further round.
+- The display is given the window as the user sees it and finds it in
+  the buffer and on the panel; a marker on the sprite or cursor plane is
+  drawn turned when it is made and placed the same way.
+
+The turned picture is the upright one, turned, sample for sample: the
+tiles, the names, the signs and the marker to the last byte. The route
+line alone can differ by a pixel on its outline (it is filled a buffer
+row at a time, and the rows run the other way across it).
+
 Settings > Map > While turning (`map.turning`) trades the look of the
 frames of a turn for their pace; a whole frame follows as soon as the
 turning stops. Measured turning by itself at 20 to 40 degrees a second:
@@ -728,13 +760,20 @@ clockwise and one back at each rate (degrees a second), and logs what
 the frames of each cost; and `LEHU_SHOT_DIR=DIR` writes what the panel
 shows, map, arrow and screens, to DIR whenever a file `take` appears there,
 which `scripts/map-shot.py` composes into a PNG (no screenshot tool reads
-the video plane). The pictures here were taken that way.
+the video plane). The pictures here were taken that way. On a panel
+mounted on its side the buffers are written as they lie, and the script
+turns the picture back: the PNG is what the user sees.
 `scripts/rotation-gpx.py` makes a drive of straights, corners, S-bends
 and a U-turn to test the turning with. The turning loop alone is timed by
 the map crate's `turn_bench` test (`LEHU_MAP_DIR=<region> cargo test -p
 lehu-map turn_bench -- --ignored --nocapture`, cross-built for the board),
 which also says what each block width would take at each angle, and
-what swapping a tile takes.
+what swapping a tile takes. Whole pictures, with the names, a route and
+the marker, upright and turned for a panel on its side, are timed with no
+display by the map crate's `mapbench` example (`mapbench REGION_DIR
+[--track DRIVE.gpx] [--turn 0,90]`); its `mapshots` example writes the
+same views as shots for `scripts/map-shot.py`, to hold a turned picture
+against the upright one.
 
 ## Night from the day tiles
 

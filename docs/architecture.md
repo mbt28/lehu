@@ -101,8 +101,10 @@ then laid out for the panel as the user sees it (1600 × 600 on a
 600 × 1600 mode) and drawn turned straight into the plane's buffer, in the
 one pass and with no second buffer; the overlay's windows and the touch
 are turned the same way at the display and at the touch reader, so
-everything in between works in the screens' own frame. The map and the
-mouse pointer are not offered on turned screens yet.
+everything in between works in the screens' own frame. The map does the
+same on the video plane: its canvases are the panel's way round, and it
+draws itself turned into them (docs/map.md). The mouse pointer's picture
+is drawn turned and its place found on the panel.
 
 The glyphs are rendered at build time in four sizes of Open Sans, so the
 board needs no fonts; text from outside (phone and device names) is reduced
