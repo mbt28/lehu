@@ -642,17 +642,22 @@ impl<S: Sink> Reader<S> {
             self.config.invert_x,
             self.config.invert_y,
         )
-        .turned(self.config.rotate);
+        .turned_for(self.config.rotate, self.config.panel);
         let mut namebuf = [0u8; 80];
         log::info!(
-            "input: touch {name} '{}' x {}..{} y {}..{} {} slots{}",
+            "input: touch {name} '{}' x {}..{} y {}..{} {} slots{}{}",
             evdev::name(fd, &mut namebuf),
             xr.0,
             xr.1,
             yr.0,
             yr.1,
             nslots,
-            if mt { "" } else { " (single-touch)" }
+            if mt { "" } else { " (single-touch)" },
+            if cal.is_turned() {
+                ", turned with the screens"
+            } else {
+                ""
+            }
         );
         self.touch = Some(TouchDev {
             file,

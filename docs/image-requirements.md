@@ -23,10 +23,11 @@ packaging in [packaging/](../packaging) sets all of this up.
   under `[display]` in `/etc/lehu/lehu.toml`. With the screens W × H
   (1600 × 600), their pixel (X, Y) is drawn at (H − 1 − Y, X) of the
   panel's buffer for 90, and at (Y, W − 1 − X) for 270, the opposite
-  turn. LEHU then draws its screens turned and turns the touch with
-  them, by the same rule backwards; the touchscreen is expected to report in the panel's own frame
-  (`touch.swap-xy` and `touch.invert-*` put it right first if it does
-  not). The phone's picture is asked for at the turned size and shown on
+  turn. LEHU then draws its screens turned. A touchscreen whose
+  ranges are those of the panel (taller than wide here, or square) is
+  turned with them, by the same rule backwards; one that reports as the
+  screens lie (0..1599 by 0..599) is taken as it comes. `touch.swap-xy`
+  and `touch.invert-*` apply first, for anything else. The phone's picture is asked for at the turned size and shown on
   the video plane as it comes: turning that plane is the system's part.
   The map and the mouse pointer are not offered on turned screens yet,
   and a plane for the screens that takes only YUV is not turned.

@@ -199,7 +199,8 @@ pub struct Config {
     pub invert_x: bool,
     pub invert_y: bool,
     /// The screens are turned on the panel (`display.rotate`, where the
-    /// display does it): a touch on the panel is given where they drew.
+    /// display does it): a touch on the panel is given where they drew. A
+    /// touchscreen that reports in the screens' frame is left alone.
     pub rotate: lehu_core::rotate::Rotate,
     /// The camera key (evdev code), 0 for none.
     pub camera_key: u16,

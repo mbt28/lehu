@@ -70,6 +70,25 @@ impl Calibration {
         self
     }
 
+    /// As `turned`, for a touchscreen whose own frame is not known: one
+    /// that reports wider than tall for screens wider than tall (or taller
+    /// for taller) is in the screens' frame already and is left alone; one
+    /// the other way round, or square, is in the panel's and is turned.
+    #[must_use]
+    pub fn turned_for(self, rotate: Rotate, screens: (u32, u32)) -> Self {
+        let (mut w, mut h) = (self.x.span, self.y.span);
+        if self.swap_xy {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let as_screens = w != h && (w > h) == (screens.0 > screens.1);
+        self.turned(if as_screens { Rotate::None } else { rotate })
+    }
+
+    /// Whether touches are turned with the screens.
+    pub fn is_turned(&self) -> bool {
+        self.rotate != Rotate::None
+    }
+
     pub fn map(&self, x: i32, y: i32) -> (u16, u16) {
         let (mut nx, mut ny) = (self.x.map(x), self.y.map(y));
         if self.swap_xy {
@@ -503,6 +522,31 @@ mod tests {
         assert_eq!(cal.map(5000, -50), (10_000, 10_000));
         let plain = Calibration::new((0, 0), (0, 0), false, false, true); // degenerate range
         assert_eq!(plain.map(0, 0), (0, 10_000));
+    }
+
+    #[test]
+    fn a_touchscreen_in_the_screens_frame_is_not_turned() {
+        let screens = (1600, 600);
+        // Reports as the screens lie: taken as it comes.
+        let wide = Calibration::new((0, 1599), (0, 599), false, false, false)
+            .turned_for(Rotate::Right, screens);
+        assert!(!wide.is_turned());
+        assert_eq!(wide.map(0, 0), (0, 0));
+        assert_eq!(wide.map(1599, 599), (10_000, 10_000));
+        // Reports as the panel scans, or says nothing by its ranges: turned.
+        let tall = Calibration::new((0, 599), (0, 1599), false, false, false)
+            .turned_for(Rotate::Right, screens);
+        assert!(tall.is_turned());
+        assert_eq!(tall.map(599, 0), (0, 0));
+        let square = Calibration::new((0, 4095), (0, 4095), false, false, false)
+            .turned_for(Rotate::Right, screens);
+        assert!(square.is_turned());
+        // The ranges are read after the swap the settings ask for.
+        let swapped = Calibration::new((0, 599), (0, 1599), true, false, false)
+            .turned_for(Rotate::Right, screens);
+        assert!(!swapped.is_turned());
+        // Nothing to turn where the screens are not.
+        assert!(!tall.turned_for(Rotate::None, (600, 1600)).is_turned());
     }
 
     #[test]

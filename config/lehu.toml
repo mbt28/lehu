@@ -24,8 +24,9 @@ codec = "auto"
 # is then 1600 x 600 to the screens, the touch and the phone. With the
 # screens W x H, their pixel (X, Y) is at (H - 1 - Y, X) of the panel's
 # buffer for 90, and at (Y, W - 1 - X) for 270, the opposite turn. Set by
-# the image, not on the screens. Turned, there is no map and no mouse
-# pointer yet.
+# the image, not on the screens. A touchscreen that reports in the
+# panel's frame is turned too; one that reports as the screens lie is not.
+# Turned, there is no map and no mouse pointer yet.
 rotate = 0
 # day, night, or auto. Auto follows the sun where the head unit is (the
 # map's position: a drive, map.fake-position, else where the map was left)
