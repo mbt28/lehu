@@ -120,10 +120,17 @@ define LEHU_USERS
 endef
 
 # hostapd's config holds the network's passphrase, which LEHU hands to the
-# phones: readable by its group, by no one else.
+# phones: readable by its group, by no one else. An image without hostapd
+# has no such file, and a permission for a missing file fails the rootfs.
+ifeq ($(BR2_PACKAGE_HOSTAPD),y)
+define LEHU_HOSTAPD_PERMISSION
+	/etc/hostapd.conf f 0640 root lehu - - - - -
+endef
+endif
+
 define LEHU_PERMISSIONS
 	/var/lib/lehu d 0750 lehu lehu - - - - -
-	/etc/hostapd.conf f 0640 root lehu - - - - -
+	$(LEHU_HOSTAPD_PERMISSION)
 endef
 
 endif
