@@ -651,6 +651,48 @@ for half a minute or is shown north up. While it turns, the SD
 card is not read: the tiles are kept decoded, 96 of them, and the card is
 read only for a tile that is not among them.
 
+All of that is memory the map holds while it is open: three north-up
+canvases and three heading-up frames in video memory, and up to 144
+buffers of tiles (96 decoded, 40 swapped, 8 spare) of 96 KiB each. For
+the 1160 x 600 the map has on a 1600 x 600 panel that is 10.7 MiB of
+pictures and 13.5 MiB of tiles, which a head unit with 64 MB has and one
+with 48 MB has not. `map.small-memory = true`, set in such a unit's image,
+has the map hold less, and show the same pictures:
+
+- One set of pictures at a time: the canvases while the map is north up,
+  the frames while it is heading up. When that changes (a drive starts or
+  ends, the map is dragged) the other set is made, the picture on the
+  panel stays until the first of the new set has replaced it, and the old
+  set is freed a tenth of a second later; for that moment both are held.
+  If the frames cannot be had the map stays north up, and if the canvases
+  cannot be had back it is shown north up on the frames (with its point
+  low on the panel, as heading up); either is tried again every five
+  seconds.
+- As many tiles as one picture wants, worked out from the panel. North
+  up: a canvas's tiles (6 x 4 there), the tiles a zoom and two zooms out
+  they are enlarged from past the set's last zoom (12 and 6), and 8 ahead:
+  50. Heading up: a frame's at 45 degrees, where it lies on the most (7 x
+  7), those they are enlarged from (16 and 9) and 8 ahead: 82, the swapped
+  tiles counted among them. While a frame's tiles are gathered none of
+  its own makes way for another, so one frame may hold more than the
+  limit (turned from swapped tiles near 45 degrees it wants 98) and the
+  next lets them go.
+- 8 tiles decoded ahead along the route for each tile the drive enters,
+  where there is room for 32, and 2 spare buffers for 8.
+
+| On a map of 1160 x 600 | Pictures | Tiles | Together |
+|---|---|---|---|
+| As it is, either way up | 10.7 MiB | 13.5 MiB | 24.2 MiB |
+| Small memory, north up | 6.8 MiB | 4.9 MiB | 11.6 MiB |
+| Small memory, heading up | 4.0 MiB | 7.9 MiB | 11.9 MiB |
+| Small memory, changing (0.1 to 0.3 s) | 10.7 MiB | 7.9 MiB | 18.6 MiB |
+
+The price is tiles read and decoded again sooner: a tile that is still
+among 96 is not always among 82. `mapbench --small-memory` (below) shows
+the same drive both ways, with the tiles decoded and the most memory
+held. The log says what the map may take when it opens and each time the
+set changes ("map: small memory, heading up: 3 frames 1224x760, ...").
+
 On a panel mounted on its side (`display.rotate`, 90 or 270) the display
 cannot turn the map either, so the map draws itself turned, as the
 screens do: its canvases are buffers the panel's way round (the 1160 x 600
@@ -771,7 +813,11 @@ which also says what each block width would take at each angle, and
 what swapping a tile takes. Whole pictures, with the names, a route and
 the marker, upright and turned for a panel on its side, are timed with no
 display by the map crate's `mapbench` example (`mapbench REGION_DIR
-[--track DRIVE.gpx] [--turn 0,90]`); its `mapshots` example writes the
+[--track DRIVE.gpx] [--turn 0,90]`), which with a track also draws the
+drive itself, a heading-up frame every 400 ms of it, and says at the end
+the tiles decoded, the most kept at once and the most memory the program
+had; `--small-memory` runs it as `map.small-memory` has the map, to hold
+the two against each other. Its `mapshots` example writes the
 same views as shots for `scripts/map-shot.py`, to hold a turned picture
 against the upright one.
 
