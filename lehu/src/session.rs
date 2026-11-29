@@ -986,11 +986,16 @@ impl Driver {
             return;
         }
         let ap = lehu_wifi::AccessPoint::read(&wifi);
+        // Said once per outage, not every 5 s on a unit with no radio.
+        static DOWN: AtomicBool = AtomicBool::new(false);
         if !ap.valid() {
-            log::warn!("wireless: the access point is not up; trying again in 5 s");
+            if !DOWN.swap(true, Ordering::Relaxed) {
+                log::warn!("wireless: the access point is not up; trying every 5 s");
+            }
             self.restart_at = Some(clock::now_ms() + 5000);
             return;
         }
+        DOWN.store(false, Ordering::Relaxed);
         let (want_cp, want_aa) = (!has(Kind::CarPlay), !has(Kind::AndroidAuto));
         if let Some(config) = self.carplay.clone().filter(|_| want_cp) {
             let ports = self.make_ports();

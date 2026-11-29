@@ -26,6 +26,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lehu_core::settings::Wifi;
 
@@ -163,13 +164,21 @@ impl AccessPoint {
             iface: settings.interface.clone(),
             ..Default::default()
         };
+        // Read again every few seconds while there is no access point: the
+        // complaint is made once, until a read works again.
+        static UNREADABLE: AtomicBool = AtomicBool::new(false);
         match fs::read_to_string(&settings.hostapd_conf) {
-            Ok(text) => parse_into(&text, &mut p),
+            Ok(text) => {
+                UNREADABLE.store(false, Ordering::Relaxed);
+                parse_into(&text, &mut p);
+            }
             Err(e) => {
-                log::warn!(
-                    "wifi: cannot read {} ({e}); no system access point configured?",
-                    settings.hostapd_conf
-                );
+                if !UNREADABLE.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "wifi: cannot read {} ({e}); no system access point configured?",
+                        settings.hostapd_conf
+                    );
+                }
             }
         }
         p.ip = ipv4_of(&p.iface).unwrap_or_default();
