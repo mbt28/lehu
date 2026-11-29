@@ -595,6 +595,102 @@ fn cursor_visible(a: CursorAt, width: u32, height: u32, ui: Option<Rect>) -> boo
     on_panel && !under_ui
 }
 
+/// The first lines of a shot's `shot.txt` (`Display::write_shot`,
+/// scripts/map-shot.py): the panel as it scans (`panel`), how the screens
+/// are turned on it, the part of the screens canvases have (`area`, as
+/// the user sees it), the canvas's buffer (its width and height, its
+/// pitch and where its chroma begins), its format and range, and the part
+/// of the buffer shown (`src`: x, y, width, height in 1/65536 pixels).
+/// Here so that what composes a shot can be tried on one made without a
+/// display.
+#[doc(hidden)]
+pub fn shot_head(
+    panel: (u32, u32),
+    rotate: Rotate,
+    area: (u32, u32),
+    (buffer, pitch, chroma): ((u32, u32), u32, usize),
+    (format, full_range): (CanvasFormat, bool),
+    src: [u32; 4],
+) -> String {
+    let mut head = format!("panel {} {}\n", panel.0, panel.1);
+    if rotate.turned() {
+        // The buffers lie as the panel scans; the picture is turned back
+        // from them. Where on the panel the canvas is shown.
+        let (w, h) = rotate.size(panel.0, panel.1);
+        let place = rotate.to_panel((0, 0, area.0.min(w), area.1.min(h)), w, h);
+        head += &format!("rotate {}\n", rotate.degrees());
+        head += &format!("place {} {} {} {}\n", place.0, place.1, place.2, place.3);
+    } else {
+        head += &format!("area {} {}\n", area.0, area.1);
+    }
+    head += &format!(
+        "canvas {} {} {pitch} {chroma} {format:?} {full_range}\n",
+        buffer.0, buffer.1
+    );
+    head += &format!("src {} {} {} {}\n", src[0], src[1], src[2], src[3]);
+    head
+}
+
+/// The part `src` (x, y, width, height, in 1/65536 pixels) of a picture
+/// `width` x `height` as the user sees it, in its buffer, which lies
+/// turned by `rotate`: the same pixels there.
+fn src_in_buffer(rotate: Rotate, src: [u32; 4], width: u32, height: u32) -> [u32; 4] {
+    let [x, y, w, h] = src;
+    match rotate {
+        Rotate::None => src,
+        Rotate::Right => [(height << 16) - (y + h), x, h, w],
+        Rotate::Left => [y, (width << 16) - (x + w), h, w],
+    }
+}
+
+/// Where on the panel a square `size` a side lies whose top left is at
+/// `at` of screens `width` x `height`: its top left in the panel's frame.
+/// It may be partly off the panel, either way.
+fn square_on_panel(
+    rotate: Rotate,
+    (x, y): (i32, i32),
+    size: u32,
+    width: u32,
+    height: u32,
+) -> (i32, i32) {
+    let (x, y, s) = (i64::from(x), i64::from(y), i64::from(size));
+    let e = rotate.edges((x, y, x + s, y + s), width, height);
+    (e.0 as i32, e.1 as i32)
+}
+
+/// A sprite's part `part` (x, y, width, height) of its canvas (`canvas`
+/// pixels, as the user sees it) at `at` of screens `screens`, cut to
+/// them: the part in the canvas's buffer and its place on the panel, both
+/// in the panel's frame. None when none of it is on the screens.
+fn sprite_on_panel(
+    rotate: Rotate,
+    (sx, sy, w, h): (u32, u32, u32, u32),
+    (x, y): (i32, i32),
+    canvas: (u32, u32),
+    screens: (u32, u32),
+) -> Option<([u32; 4], [u32; 2])> {
+    let (pw, ph) = (i64::from(screens.0), i64::from(screens.1));
+    let (x0, y0) = (i64::from(x).max(0), i64::from(y).max(0));
+    let x1 = (i64::from(x) + i64::from(w)).min(pw);
+    let y1 = (i64::from(y) + i64::from(h)).min(ph);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let sx = i64::from(sx) + x0 - i64::from(x);
+    let sy = i64::from(sy) + y0 - i64::from(y);
+    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    if sx < 0
+        || sy < 0
+        || sx + i64::from(w) > i64::from(canvas.0)
+        || sy + i64::from(h) > i64::from(canvas.1)
+    {
+        return None;
+    }
+    let (bx, by, bw, bh) = rotate.to_panel((sx as u32, sy as u32, w, h), canvas.0, canvas.1);
+    let (px, py, _, _) = rotate.to_panel((x0 as u32, y0 as u32, w, h), screens.0, screens.1);
+    Some(([bx, by, bw, bh], [px, py]))
+}
+
 /// What libdrm's drmIsMaster does: AUTH_MAGIC is a master-only ioctl, so
 /// EACCES means "not master" and any other answer means we are.
 fn is_master(card: &Card) -> bool {
@@ -946,6 +1042,12 @@ impl Display {
             );
         }
         self.rotate = rotate;
+        // Canvases have the whole of the screens until told less.
+        let area = rotate.size(self.width, self.height);
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .canvas_area = area;
         self
     }
 
@@ -1309,8 +1411,9 @@ impl Display {
         self.lock().canvas_full_range = full;
     }
 
-    /// The part of the panel canvases are shown in, from its top left:
-    /// the whole panel unless `set_canvas_area` said less.
+    /// The part of the panel canvases are shown in, from its top left as
+    /// the user sees it: the whole panel unless `set_canvas_area` said
+    /// less. The screens' pixels, as `width` and `height` are.
     pub fn canvas_area(&self) -> (u32, u32) {
         self.lock().canvas_area
     }
@@ -1318,11 +1421,13 @@ impl Display {
     /// Canvases are shown in the panel's top left `width` x `height`
     /// pixels (no more than the panel) from the next one on: on a wide
     /// panel the map beside the screens' side panel, which covers the
-    /// rest. What shows a canvas takes its size from `canvas_area`.
+    /// rest. What shows a canvas takes its size from `canvas_area`. Where
+    /// the screens are turned, so is the part: the plane has the pixels
+    /// of the panel the screens' top left `width` x `height` lie on.
     pub fn set_canvas_area(&self, width: u32, height: u32) {
         self.lock().canvas_area = (
-            width.clamp(1, self.width.max(1)),
-            height.clamp(1, self.height.max(1)),
+            width.clamp(1, self.width().max(1)),
+            height.clamp(1, self.height().max(1)),
         );
     }
 
@@ -1540,10 +1645,18 @@ impl Display {
 /// panel-sized window. Moving the window is a commit, no copy. Owned by
 /// whoever draws into it, on any thread: the mapping is its alone.
 /// Write-combined memory: written in rows, never read back.
+///
+/// On a display whose screens are turned (`Display::rotated`) the buffer
+/// is the panel's way round, and whoever draws into it draws turned
+/// (`rotation`): `width` and `height`, and every place given to the
+/// display, are the picture's as the user sees it; `pitch`,
+/// `chroma_offset` and `pixels` are the buffer's.
 pub struct Canvas {
     dumb: Dumb,
     width: u32,
     height: u32,
+    /// How the picture lies in the buffer.
+    rotate: Rotate,
     format: CanvasFormat,
     /// For the cursor plane: ARGB8888 with premultiplied alpha, as DRM
     /// planes take it unless told otherwise.
@@ -1570,7 +1683,8 @@ pub enum CanvasFormat {
 
 /// A part of a sprite canvas on the sprite plane: the `w` x `h` pixels
 /// at (`sx`, `sy`) of `canvas`, at (`x`, `y`) of the panel. The parts
-/// off the panel are cut off.
+/// off the panel are cut off. All as the user sees them: on turned
+/// screens the display finds them in the panel's frame.
 #[derive(Clone, Copy)]
 pub struct Sprite<'a> {
     pub canvas: &'a Canvas,
@@ -1595,6 +1709,19 @@ impl Canvas {
         self.format
     }
 
+    /// How the picture lies in the buffer: the pixel (x, y) of the
+    /// picture is the buffer's pixel `rotation().pixel((x, y), width,
+    /// height)`.
+    pub fn rotation(&self) -> Rotate {
+        self.rotate
+    }
+
+    /// The buffer's own width and height: the picture's, swapped where
+    /// it lies turned.
+    pub fn buffer_size(&self) -> (u32, u32) {
+        self.rotate.size(self.width, self.height)
+    }
+
     /// Bytes from one row to the next (of either plane, in NV12).
     pub fn pitch(&self) -> usize {
         self.dumb.pitch as usize
@@ -1603,7 +1730,7 @@ impl Canvas {
     /// Where the chroma rows begin, in NV12; the buffer's end otherwise.
     pub fn chroma_offset(&self) -> usize {
         match self.format {
-            CanvasFormat::Nv12 => self.pitch() * self.height as usize,
+            CanvasFormat::Nv12 => self.pitch() * self.buffer_size().1 as usize,
             _ => self.dumb.size,
         }
     }
@@ -1635,11 +1762,13 @@ impl Display {
         } else {
             (CanvasFormat::Xrgb8888, DrmFourcc::Xrgb8888, 4)
         };
-        let dumb = Dumb::create(&self.card, width, height, fourcc, bpp)?;
+        let (bw, bh) = self.rotate.size(width, height);
+        let dumb = Dumb::create(&self.card, bw, bh, fourcc, bpp)?;
         Ok(Canvas {
             dumb,
             width,
             height,
+            rotate: self.rotate,
             format,
             cursor: false,
         })
@@ -1654,11 +1783,13 @@ impl Display {
     /// A transparent ARGB8888 canvas of `width` x `height` for the sprite
     /// plane.
     pub fn sprite_canvas(&self, width: u32, height: u32) -> Result<Canvas, Error> {
-        let dumb = Dumb::create(&self.card, width, height, DrmFourcc::Argb8888, 4)?;
+        let (bw, bh) = self.rotate.size(width, height);
+        let dumb = Dumb::create(&self.card, bw, bh, DrmFourcc::Argb8888, 4)?;
         Ok(Canvas {
             dumb,
             width,
             height,
+            rotate: self.rotate,
             format: CanvasFormat::Argb8888,
             cursor: false,
         })
@@ -1683,7 +1814,7 @@ impl Display {
         self.has_cursor_plane() && self.map_cursor && !self.lock().cursor_refused
     }
 
-    /// The mouse pointer with its tip at (`x`, `y`) of the panel, or none.
+    /// The mouse pointer with its tip at (`x`, `y`) of the screens, or none.
     /// It takes the cursor plane from the map's marker and shows above
     /// everything, the screens too. Committed at once when nothing else
     /// is pending, else carried by the next commit; false then: call again
@@ -1698,12 +1829,12 @@ impl Display {
         }
         st.pointer = match at {
             Some((x, y)) => match self.pointer_fb(&mut st) {
-                Some(fb) => Some(CursorAt {
-                    fb,
-                    size: crate::pointer::SIZE,
-                    x: x - crate::pointer::HOT.0,
-                    y: y - crate::pointer::HOT.1,
-                }),
+                Some(fb) => {
+                    let size = crate::pointer::SIZE;
+                    let at = (x - crate::pointer::HOT.0, y - crate::pointer::HOT.1);
+                    let (x, y) = self.square_on_panel(at, size);
+                    Some(CursorAt { fb, size, x, y })
+                }
                 None => return true,
             },
             None => None,
@@ -1738,7 +1869,7 @@ impl Display {
                     // bytes, alive as long as the buffer; the lock makes
                     // this the only view of it.
                     let px = unsafe { std::slice::from_raw_parts_mut(d.map.as_ptr(), d.size) };
-                    crate::pointer::draw(px, d.pitch as usize);
+                    crate::pointer::draw(px, d.pitch as usize, self.rotate);
                     st.pointer_buf = Some(d);
                 }
                 Err(e) => {
@@ -1765,6 +1896,7 @@ impl Display {
             dumb,
             width: size,
             height: size,
+            rotate: self.rotate,
             format: CanvasFormat::Argb8888,
             cursor: true,
         })
@@ -1776,13 +1908,20 @@ impl Display {
         self.lock().cursor_fb == u32::from(canvas.dumb.fb)
     }
 
+    /// Where on the panel a square `size` a side lies whose top left is
+    /// at `at` of the screens: its top left there. It may be partly off.
+    fn square_on_panel(&self, at: (i32, i32), size: u32) -> (i32, i32) {
+        square_on_panel(self.rotate, at, size, self.width(), self.height())
+    }
+
     /// The cursor's place for a sprite of a cursor canvas.
-    fn cursor_at(s: &Sprite<'_>) -> CursorAt {
+    fn cursor_at(&self, s: &Sprite<'_>) -> CursorAt {
+        let (x, y) = self.square_on_panel((s.x, s.y), s.canvas.width);
         CursorAt {
             fb: u32::from(s.canvas.dumb.fb),
             size: s.canvas.width,
-            x: s.x,
-            y: s.y,
+            x,
+            y,
         }
     }
 
@@ -1842,24 +1981,25 @@ impl Display {
             return false;
         };
         // Cut to the panel: the plane is never placed partly off it.
-        let (pw, ph) = (i64::from(self.width), i64::from(self.height));
-        let (x0, y0) = (i64::from(s.x).max(0), i64::from(s.y).max(0));
-        let x1 = (i64::from(s.x) + i64::from(s.w)).min(pw);
-        let y1 = (i64::from(s.y) + i64::from(s.h)).min(ph);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(([sx, sy, w, h], [x0, y0])) = sprite_on_panel(
+            self.rotate,
+            (s.sx, s.sy, s.w, s.h),
+            (s.x, s.y),
+            (s.canvas.width, s.canvas.height),
+            (self.width(), self.height()),
+        ) else {
             return false;
-        }
-        let sx = i64::from(s.sx) + x0 - i64::from(s.x);
-        let sy = i64::from(s.sy) + y0 - i64::from(s.y);
-        let (w, h) = ((x1 - x0) as u64, (y1 - y0) as u64);
+        };
+        let (sx, sy, w, h) = (u64::from(sx), u64::from(sy), u64::from(w), u64::from(h));
+        let (x0, y0) = (u64::from(x0), u64::from(y0));
         req.add(*id, p.fb, u64::from(u32::from(s.canvas.dumb.fb)));
         req.add(*id, p.crtc, u64::from(self.crtc));
-        req.add(*id, p.src_x, (sx as u64) << 16);
-        req.add(*id, p.src_y, (sy as u64) << 16);
+        req.add(*id, p.src_x, sx << 16);
+        req.add(*id, p.src_y, sy << 16);
         req.add(*id, p.src_w, w << 16);
         req.add(*id, p.src_h, h << 16);
-        req.add(*id, p.crtc_x, x0 as u64);
-        req.add(*id, p.crtc_y, y0 as u64);
+        req.add(*id, p.crtc_x, x0);
+        req.add(*id, p.crtc_y, y0);
         req.add(*id, p.crtc_w, w);
         req.add(*id, p.crtc_h, h);
         if let Some((z, max)) = p.zpos {
@@ -1921,7 +2061,9 @@ impl Display {
 
     /// Show the window of `canvas` whose top left is (`x`, `y`) and whose
     /// size is the panel's (`canvas_area`'s, when less was set), 1:1, on
-    /// the video plane. Like `show_camera`: the decoder's
+    /// the video plane; of the picture as the user sees it, which on
+    /// turned screens the display finds in the canvas's buffer and on the
+    /// panel. Like `show_camera`: the decoder's
     /// frames wait while `hold_video` holds them, a pending flip gives
     /// `Busy`, and the canvas stays on scanout until a later picture
     /// replaces it (keep the last three shown alive). The sprite plane
@@ -1994,13 +2136,21 @@ impl Display {
         {
             return Show::Failed;
         }
+        // The part in the canvas's buffer, which lies as the panel does.
+        let src = src_in_buffer(canvas.rotate, src, canvas.width, canvas.height);
+        let [x, y, w, h] = src.map(u64::from);
         let mut st = self.lock();
         st.request.clear();
         let flags = self.add_modeset(&mut st);
         let p = &self.video_props;
         let plane = self.video_plane;
         let full_range = st.canvas_full_range;
-        let area = st.canvas_area;
+        // The screens' top left part, where it lies on the panel.
+        let area = self.rotate.to_panel(
+            (0, 0, st.canvas_area.0, st.canvas_area.1),
+            self.width(),
+            self.height(),
+        );
         let req = &mut st.request;
         req.add(plane, p.fb, u64::from(u32::from(canvas.dumb.fb)));
         req.add(plane, p.crtc, u64::from(self.crtc));
@@ -2008,10 +2158,10 @@ impl Display {
         req.add(plane, p.src_y, y);
         req.add(plane, p.src_w, w);
         req.add(plane, p.src_h, h);
-        req.add(plane, p.crtc_x, 0);
-        req.add(plane, p.crtc_y, 0);
-        req.add(plane, p.crtc_w, u64::from(area.0));
-        req.add(plane, p.crtc_h, u64::from(area.1));
+        req.add(plane, p.crtc_x, u64::from(area.0));
+        req.add(plane, p.crtc_y, u64::from(area.1));
+        req.add(plane, p.crtc_w, u64::from(area.2));
+        req.add(plane, p.crtc_h, u64::from(area.3));
         if let Some((id, limited, full)) = p.color_range {
             req.add(plane, id, if full_range { full } else { limited });
         }
@@ -2019,7 +2169,7 @@ impl Display {
         let shot_sprite = sprite;
         st.cursor_want = sprite
             .filter(|_| on_cursor && !st.cursor_refused)
-            .map(Self::cursor_at);
+            .map(|s| self.cursor_at(s));
         let ui = st.band.shown();
         let cursor_fb = self.add_cursor(&mut st, ui);
         let sprite = sprite.filter(|_| !on_cursor && !st.sprite_refused);
@@ -2069,7 +2219,11 @@ impl Display {
 
     /// What the panel shows, to `dir`: `shot.txt` with the sizes and
     /// places, and the bytes of the canvas (`shot-canvas.bin`), the sprite
-    /// shown (`shot-sprite.bin`) and the UI buffer (`shot-ui.bin`).
+    /// shown (`shot-sprite.bin`) and the UI buffer (`shot-ui.bin`). All in
+    /// the panel's frame, as the buffers lie; where the screens are
+    /// turned a line `rotate` says so, and `place` where on the panel the
+    /// canvas is shown, for the picture to be turned back as the user
+    /// sees it (scripts/map-shot.py).
     fn write_shot(
         &self,
         dir: &std::path::Path,
@@ -2084,19 +2238,18 @@ impl Display {
             // alive while the buffer is; read under the display's lock.
             unsafe { std::slice::from_raw_parts(d.map.as_ptr(), d.size) }
         };
-        let mut head = String::new();
-        head += &format!("panel {} {}\n", self.width, self.height);
-        head += &format!("area {} {}\n", st.canvas_area.0, st.canvas_area.1);
-        head += &format!(
-            "canvas {} {} {} {} {:?} {}\n",
-            canvas.width,
-            canvas.height,
-            canvas.dumb.pitch,
-            canvas.chroma_offset(),
-            canvas.format,
-            st.canvas_full_range
+        let mut head = shot_head(
+            (self.width, self.height),
+            self.rotate,
+            st.canvas_area,
+            (
+                canvas.buffer_size(),
+                canvas.dumb.pitch,
+                canvas.chroma_offset(),
+            ),
+            (canvas.format, st.canvas_full_range),
+            src,
         );
-        head += &format!("src {} {} {} {}\n", src[0], src[1], src[2], src[3]);
         std::fs::write(dir.join("shot-canvas.bin"), bytes(&canvas.dumb))?;
         let shown = |s: &&Sprite<'_>| {
             if s.canvas.cursor {
@@ -2108,17 +2261,25 @@ impl Display {
         if let Some(s) = sprite.filter(shown) {
             // The cursor's pixels are premultiplied; it is hidden where
             // the UI would cover it, so the order of the two is moot.
+            let (cw, ch) = s.canvas.buffer_size();
+            let (sx, sy, w, h) =
+                self.rotate
+                    .to_panel((s.sx, s.sy, s.w, s.h), s.canvas.width, s.canvas.height);
+            let at = self.rotate.edges(
+                (
+                    i64::from(s.x),
+                    i64::from(s.y),
+                    i64::from(s.x) + i64::from(s.w),
+                    i64::from(s.y) + i64::from(s.h),
+                ),
+                self.width(),
+                self.height(),
+            );
             head += &format!(
-                "sprite {} {} {} {} {} {} {} {} {} {}\n",
-                s.canvas.width,
-                s.canvas.height,
+                "sprite {cw} {ch} {} {sx} {sy} {w} {h} {} {} {}\n",
                 s.canvas.dumb.pitch,
-                s.sx,
-                s.sy,
-                s.w,
-                s.h,
-                s.x,
-                s.y,
+                at.0,
+                at.1,
                 if s.canvas.cursor {
                     "premultiplied"
                 } else {
@@ -2207,6 +2368,105 @@ mod tests {
         assert!(cursor_visible(big(384, 332), 800, 480, Some(bar)));
         assert!(cursor_visible(big(-63, -63), 800, 480, None));
         assert!(!cursor_visible(big(-64, 10), 800, 480, None));
+    }
+
+    #[test]
+    fn a_canvas_s_part_is_found_in_its_turned_buffer() {
+        let f = |v: u32| v << 16;
+        let (w, h) = (1536, 1024);
+        let src = [f(100), f(40), f(1160), f(600)];
+        assert_eq!(src_in_buffer(Rotate::None, src, w, h), src);
+        // Clockwise the picture's top is the buffer's right edge: rows 40
+        // to 640 of 1024 are columns 384 to 984, the columns the rows.
+        assert_eq!(
+            src_in_buffer(Rotate::Right, src, w, h),
+            [f(384), f(100), f(600), f(1160)]
+        );
+        assert_eq!(
+            src_in_buffer(Rotate::Left, src, w, h),
+            [f(40), f(276), f(600), f(1160)]
+        );
+        // The same pixels as the rectangle's rule gives, fractions kept.
+        for r in [Rotate::Right, Rotate::Left] {
+            let (x, y, pw, ph) = r.to_panel((100, 40, 1160, 600), w, h);
+            assert_eq!(src_in_buffer(r, src, w, h), [f(x), f(y), f(pw), f(ph)]);
+            let half = [f(100) + 32768, f(40), f(580), f(300)];
+            let b = src_in_buffer(r, half, w, h);
+            assert_eq!((b[2], b[3]), (f(300), f(580)));
+            assert!(u64::from(b[0]) + u64::from(b[2]) <= u64::from(f(h)));
+            assert!(u64::from(b[1]) + u64::from(b[3]) <= u64::from(f(w)));
+        }
+        // The whole picture is the whole buffer.
+        for r in [Rotate::Right, Rotate::Left] {
+            assert_eq!(
+                src_in_buffer(r, [0, 0, f(w), f(h)], w, h),
+                [0, 0, f(h), f(w)]
+            );
+        }
+    }
+
+    #[test]
+    fn the_cursor_and_the_sprite_are_placed_on_the_turned_panel() {
+        let (w, h) = (1600, 600);
+        // Not turned: where it is.
+        assert_eq!(square_on_panel(Rotate::None, (10, 20), 32, w, h), (10, 20));
+        // A 32 pixel square at the screens' top left: clockwise at the
+        // panel's top right, the other way at its bottom left.
+        assert_eq!(square_on_panel(Rotate::Right, (0, 0), 32, w, h), (568, 0));
+        assert_eq!(square_on_panel(Rotate::Left, (0, 0), 32, w, h), (0, 1568));
+        // Its middle stays its middle: the marker's point under it.
+        for r in [Rotate::Right, Rotate::Left] {
+            for (at, size) in [((564, 398), 32u32), ((548, 382), 64), ((-10, 590), 64)] {
+                let (px, py) = square_on_panel(r, at, size, w, h);
+                let half = size as i32 / 2;
+                // The square's four middle pixels map among themselves.
+                let m = r.pixel((i64::from(at.0 + half), i64::from(at.1 + half)), w, h);
+                let lo = (i64::from(px + half - 1), i64::from(py + half - 1));
+                assert!(
+                    (lo.0..=lo.0 + 1).contains(&m.0) && (lo.1..=lo.1 + 1).contains(&m.1),
+                    "{r:?} {at:?} {size}: {m:?} {lo:?}"
+                );
+            }
+            // Partly off the screens' left and bottom: off the panel too,
+            // by as much.
+            let (px, py) = square_on_panel(r, (-10, 590), 64, w, h);
+            match r {
+                Rotate::Right => assert_eq!((px, py), (-54, -10)),
+                _ => assert_eq!((px, py), (590, 1546)),
+            }
+        }
+        // A sprite's cell (48 a side, at 96, 48 of a 432 x 384 sheet) at
+        // the screens' (556, 390).
+        let cell = (96, 48, 48, 48);
+        let sheet = (432, 384);
+        assert_eq!(
+            sprite_on_panel(Rotate::None, cell, (556, 390), sheet, (w, h)),
+            Some(([96, 48, 48, 48], [556, 390]))
+        );
+        assert_eq!(
+            sprite_on_panel(Rotate::Right, cell, (556, 390), sheet, (w, h)),
+            Some(([384 - 96, 96, 48, 48], [600 - 438, 556]))
+        );
+        assert_eq!(
+            sprite_on_panel(Rotate::Left, cell, (556, 390), sheet, (w, h)),
+            Some(([48, 432 - 144, 48, 48], [390, 1600 - 604]))
+        );
+        // Half off the screens' top: the half left, from the cell's lower
+        // half; clockwise that is the left half of the turned cell, at the
+        // panel's right edge.
+        assert_eq!(
+            sprite_on_panel(Rotate::Right, cell, (556, -24), sheet, (w, h)),
+            Some(([384 - 96, 96, 24, 48], [576, 556]))
+        );
+        // Off the screens altogether: nothing.
+        assert_eq!(
+            sprite_on_panel(Rotate::Right, cell, (1600, 0), sheet, (w, h)),
+            None
+        );
+        assert_eq!(
+            sprite_on_panel(Rotate::Left, cell, (0, -48), sheet, (w, h)),
+            None
+        );
     }
 
     #[test]

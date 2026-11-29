@@ -13,6 +13,11 @@ Copy the folder to a PC and run
 
 which draws the canvas as the panel showed it (the part shown, scaled to
 the panel), the sprite (the arrow) over it, and the UI plane over both.
+
+On a panel mounted on its side (display.rotate) every buffer lies as the
+panel scans it, turned; shot.txt then has a line `rotate 90` (or 270),
+and the picture, composed as the panel scans it, is turned back at the
+end: the PNG is what the user sees, the right way up.
 """
 
 import sys
@@ -53,13 +58,18 @@ def main():
     sx, sy, sw, sh = (int(v) / 65536 for v in head["src"])
     pic = pic.crop((round(sx), round(sy), round(sx + sw), round(sy + sh)))
     # The canvas fills the panel, or its top left part beside the screens'
-    # side panel on a wide one.
-    aw, ah = (int(v) for v in head.get("area", (pw, ph)))
+    # side panel on a wide one; on a panel on its side, the part `place`
+    # says (the screens' top left part, where it lies on the panel).
+    if "place" in head:
+        ax, ay, aw, ah = (int(v) for v in head["place"])
+    else:
+        ax, ay = 0, 0
+        aw, ah = (int(v) for v in head.get("area", (pw, ph)))
     if pic.size != (aw, ah):
         pic = pic.resize((aw, ah), Image.BILINEAR)
-    if (aw, ah) != (pw, ph):
+    if (ax, ay, aw, ah) != (0, 0, pw, ph):
         whole = Image.new("RGB", (pw, ph))
-        whole.paste(pic, (0, 0))
+        whole.paste(pic, (ax, ay))
         pic = whole
     pic = pic.convert("RGBA")
     if "sprite" in head:
@@ -83,6 +93,13 @@ def main():
         ui = Image.frombytes(kind, (pw, ph), raw[: ph * upitch], "raw", mode, upitch)
         part = ui.crop((x0, y0, x1, y1)).convert("RGBA")
         pic.alpha_composite(part, (x0, y0))
+    # Turned back as the user sees it: the screens' top is the panel's
+    # right edge at 90, its left edge at 270.
+    turn = int(head.get("rotate", ["0"])[0])
+    if turn == 90:
+        pic = pic.transpose(Image.ROTATE_90)
+    elif turn == 270:
+        pic = pic.transpose(Image.ROTATE_270)
     pic.convert("RGB").save(out)
     print(out, file=sys.stderr)
 
