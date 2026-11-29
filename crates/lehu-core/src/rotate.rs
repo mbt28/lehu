@@ -88,6 +88,64 @@ impl Rotate {
         }
     }
 
+    /// The turn that takes the panel's frame back to the screens'.
+    #[must_use]
+    pub fn back(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Right => Self::Left,
+            Self::Left => Self::Right,
+        }
+    }
+
+    /// The pixel (`x`, `y`) of a picture `width` x `height` as the user
+    /// sees it, in the panel's frame; it may lie outside the picture.
+    pub fn pixel(self, (x, y): (i64, i64), width: u32, height: u32) -> (i64, i64) {
+        match self {
+            Self::None => (x, y),
+            Self::Right => (i64::from(height) - 1 - y, x),
+            Self::Left => (y, i64::from(width) - 1 - x),
+        }
+    }
+
+    /// A point in 1/`unit` pixels of such a picture (a pixel's middle
+    /// half a pixel in), in the panel's frame, in the same measure: a
+    /// pixel's middle lands on the middle of the pixel `pixel` gives.
+    pub fn point(self, (x, y): (i64, i64), unit: i64, width: u32, height: u32) -> (i64, i64) {
+        match self {
+            Self::None => (x, y),
+            Self::Right => (i64::from(height) * unit - y, x),
+            Self::Left => (y, i64::from(width) * unit - x),
+        }
+    }
+
+    /// A way on the picture (x right, y down) as it lies in the panel's
+    /// frame: turned a quarter with it, its length kept.
+    pub fn way(self, (x, y): (i64, i64)) -> (i64, i64) {
+        match self {
+            Self::None => (x, y),
+            Self::Right => (-y, x),
+            Self::Left => (y, -x),
+        }
+    }
+
+    /// The rectangle left, top, right, bottom (the last two outside it)
+    /// of such a picture in the panel's frame, the same way; it may reach
+    /// outside the picture.
+    pub fn edges(
+        self,
+        (left, top, right, bottom): (i64, i64, i64, i64),
+        width: u32,
+        height: u32,
+    ) -> (i64, i64, i64, i64) {
+        let (w, h) = (i64::from(width), i64::from(height));
+        match self {
+            Self::None => (left, top, right, bottom),
+            Self::Right => (h - bottom, left, h - top, right),
+            Self::Left => (top, w - right, bottom, w - left),
+        }
+    }
+
     /// A touch at (`x`, `y`) of the panel, each `0..=scale` across it, on
     /// the screens, in the same measure.
     pub fn touch(self, x: u16, y: u16, scale: u16) -> (u16, u16) {
@@ -169,6 +227,49 @@ mod tests {
             // The whole of the screens is the whole of the panel.
             assert_eq!(r.to_panel((0, 0, W, H), W, H), (0, 0, H, W));
         }
+    }
+
+    #[test]
+    fn pixels_points_ways_and_edges_follow_the_rectangles_rule() {
+        for r in [Rotate::None, Rotate::Right, Rotate::Left] {
+            let (pw, ph) = r.size(W, H);
+            for (x, y) in [(0i64, 0i64), (1599, 0), (0, 599), (1599, 599), (1234, 77)] {
+                // A pixel where its one-pixel rectangle is.
+                let (rx, ry, _, _) = r.to_panel((x as u32, y as u32, 1, 1), W, H);
+                let p = r.pixel((x, y), W, H);
+                assert_eq!(p, (i64::from(rx), i64::from(ry)), "{r:?} {x},{y}");
+                // And back again by the opposite turn.
+                assert_eq!(r.back().pixel(p, pw, ph), (x, y));
+                // Its middle, in sixteenths, on the middle of that pixel.
+                let m = r.point((x * 16 + 8, y * 16 + 8), 16, W, H);
+                assert_eq!(m, (p.0 * 16 + 8, p.1 * 16 + 8));
+                assert_eq!(r.back().point(m, 16, pw, ph), (x * 16 + 8, y * 16 + 8));
+            }
+            // A rectangle by its edges, as by its place and size.
+            let (x, y, w, h) = r.to_panel((1300, 500, 280, 80), W, H);
+            let e = r.edges((1300, 500, 1580, 580), W, H);
+            assert_eq!(
+                e,
+                (
+                    i64::from(x),
+                    i64::from(y),
+                    i64::from(x + w),
+                    i64::from(y + h)
+                )
+            );
+            // One partly off the picture keeps its size.
+            let e = r.edges((-10, -20, 30, 40), W, H);
+            let (ew, eh) = r.size(40, 60);
+            assert_eq!((e.2 - e.0, e.3 - e.1), (i64::from(ew), i64::from(eh)));
+            // A step of a pixel right is the step between the two pixels.
+            let (a, b) = (r.pixel((5, 7), W, H), r.pixel((6, 7), W, H));
+            assert_eq!(r.way((1, 0)), (b.0 - a.0, b.1 - a.1));
+            let c = r.pixel((5, 8), W, H);
+            assert_eq!(r.way((0, 1)), (c.0 - a.0, c.1 - a.1));
+            assert_eq!(r.back().way(r.way((3, -4))), (3, -4));
+        }
+        assert_eq!(Rotate::Right.back(), Rotate::Left);
+        assert_eq!(Rotate::None.back(), Rotate::None);
     }
 
     #[test]
