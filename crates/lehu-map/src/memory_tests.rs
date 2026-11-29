@@ -26,6 +26,7 @@ fn the_tiles_kept_are_what_a_picture_of_the_panel_wants() {
     assert_eq!(frame_side((1224, 760)), 7);
     assert_eq!(up.cached, 49 + 16 + 9 + SMALL_AHEAD);
     assert_eq!(up.buffers(), 84);
+    assert_eq!(up.bytes(), 84 * 96 * 1024);
     // With room: 96 and 40 and 8.
     assert_eq!(Limits::ROOMY.buffers(), 144);
     // The F1C200s's 800 x 480: its frame of 864 x 640 on six by six, and

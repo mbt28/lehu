@@ -279,6 +279,18 @@ cursor-size = "medium"
 #                  the names: several times as quick, and pixelated.
 # A whole frame follows as soon as the turning stops.
 turning = "sharp"
+# For a head unit short of memory; set in the image's file. As it is, the
+# map holds three north-up canvases and three heading-up frames in video
+# memory and up to 144 decoded tiles: 10.7 MiB and 13.5 MiB for the 1160 x
+# 600 the map has on a 1600 x 600 panel. true: only the pictures of the way
+# it is shown are held, the others made when it changes between north up
+# and heading up and the old ones freed once a new picture is on the panel;
+# and only as many tiles are kept as one picture of that size wants (52
+# north up, 84 heading up there), with 8 decoded ahead along the route for
+# 32: under 12 MiB in all. The pictures are the same; a tile is read and
+# decoded again sooner. Without the memory for the frames the map stays
+# north up, as ever.
+small-memory = false
 
 [update]
 # Settings > Update installs LEHU OS updates (on LEHU OS only: its installer,

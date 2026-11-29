@@ -918,7 +918,14 @@ impl AppHost {
             }
             None => None,
         };
-        match Viewer::start(display, set.clone(), night, view, self.map_marker_plane()) {
+        match Viewer::start(
+            display,
+            set.clone(),
+            night,
+            view,
+            self.map_marker_plane(),
+            self.settings.map.small_memory,
+        ) {
             Ok(viewer) => {
                 viewer.set_night(self.night_now());
                 self.map = Some(viewer);

@@ -145,6 +145,11 @@ impl Limits {
     pub fn buffers(&self) -> usize {
         self.cached + self.spare + if self.shared { 0 } else { self.swapped }
     }
+
+    /// And their bytes.
+    pub fn bytes(&self) -> usize {
+        self.buffers() * TILE_BYTES
+    }
 }
 
 /// Tiles remembered as missing, besides: a few bytes each, kept apart so

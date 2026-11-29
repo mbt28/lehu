@@ -386,6 +386,10 @@ pub struct Map {
     pub cursor_size: CursorSize,
     /// How the map is made while it turns. Settings > Map > While turning.
     pub turning: Turning,
+    /// For a head unit short of memory: the map holds its north-up
+    /// canvases or its heading-up frames, not both, and keeps as many
+    /// decoded tiles as one picture of the panel's size wants.
+    pub small_memory: bool,
 }
 
 /// A destination Map > Go to drove to: its name, the town it is in, and
@@ -589,6 +593,7 @@ impl Default for Map {
             cursor: true,
             cursor_size: CursorSize::Medium,
             turning: Turning::Sharp,
+            small_memory: false,
         }
     }
 }
