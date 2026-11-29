@@ -67,13 +67,13 @@ fn noise_png(path: &Path, key: (u8, i64, i64)) {
 }
 
 /// The tile the test views are about, at `ZOOM`.
-const ZOOM: u8 = 14;
+pub(crate) const ZOOM: u8 = 14;
 const TX: i64 = 3051;
 const TY: i64 = 4577;
 
 /// A world point from pixels of `ZOOM`, counted from the test tile's
 /// top left.
-fn world(x: i64, y: i64) -> (i64, i64) {
+pub(crate) fn world(x: i64, y: i64) -> (i64, i64) {
     let s = WORLD_Z - ZOOM;
     ((TX * 256 + x) << s, (TY * 256 + y) << s)
 }
@@ -82,7 +82,7 @@ fn world(x: i64, y: i64) -> (i64, i64) {
 /// names as data: streets along several ways and places. One tile is
 /// missing and has its parent (it is made by enlarging that), one is
 /// missing with no parent (land).
-fn noise_set(name: &str) -> PathBuf {
+pub(crate) fn noise_set(name: &str) -> PathBuf {
     let dir = temp(name);
     std::fs::write(dir.join("map.toml"), META).unwrap();
     for y in TY - 4..TY + 4 {
@@ -123,7 +123,7 @@ fn noise_set(name: &str) -> PathBuf {
 
 /// The panel the pictures are for: small, so the tests are quick, and
 /// no multiple of a tile.
-const PANEL: (u32, u32) = (360, 200);
+pub(crate) const PANEL: (u32, u32) = (360, 200);
 
 fn offscreen(dir: &Path, turn: Rotate) -> Offscreen {
     let o = Offscreen::new(TileSet::open(dir).unwrap(), None, PANEL, turn, false);
@@ -133,7 +133,7 @@ fn offscreen(dir: &Path, turn: Rotate) -> Offscreen {
 
 /// A route across the test tile and its neighbours: along a row, down a
 /// column, aslant both ways and round a bend.
-fn route() -> Vec<(i64, i64)> {
+pub(crate) fn route() -> Vec<(i64, i64)> {
     let mut points = vec![
         world(-300, 40),
         world(-80, 40),

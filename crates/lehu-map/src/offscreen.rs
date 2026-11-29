@@ -17,7 +17,7 @@ use lehu_core::rotate::Rotate;
 use crate::hw::HwJpeg;
 use crate::labels::Names;
 use crate::nv12::{self, Surface};
-use crate::tiles::Tiles;
+use crate::tiles::{Limits, TILE_BYTES, Tiles};
 use crate::tileset::TileSet;
 use crate::view::{Layout, TILE, View, WORLD_Z};
 use crate::viewer::{self, DrawnRoute, Marker, Progress, UpCost, UpFrame};
@@ -180,8 +180,15 @@ pub struct Offscreen {
     panel: (u32, u32),
     cols: u32,
     rows: u32,
-    north: Buffer,
-    up: Buffer,
+    turn: Rotate,
+    /// The canvas and the frame; where memory is short
+    /// (`set_small_memory`) only the one made last, as the viewer holds
+    /// only one set of them.
+    north: Option<Buffer>,
+    up: Option<Buffer>,
+    small: bool,
+    /// The most buffers of tiles kept after a picture.
+    most: usize,
     /// The route as drawn at a zoom: simplified to its pixel once.
     simple: Option<Simple>,
     /// The tiles decode on the video engine: its device, and how its
@@ -227,6 +234,7 @@ impl Offscreen {
         let mut tiles = Tiles::new(set, night, hw);
         tiles.set_turn(turn);
         let up_size = UpFrame::of(panel).size;
+        let north_size = (cols * TILE as u32, rows * TILE as u32);
         Self {
             tiles,
             names,
@@ -234,10 +242,80 @@ impl Offscreen {
             panel,
             cols,
             rows,
-            north: Buffer::new((cols * TILE as u32, rows * TILE as u32), turn),
-            up: Buffer::new(up_size, turn),
+            turn,
+            north: Some(Buffer::new(north_size, turn)),
+            up: Some(Buffer::new(up_size, turn)),
+            small: false,
+            most: 0,
             simple: None,
             engine: device,
+        }
+    }
+
+    /// As a head unit short of memory has the map (`map.small-memory`):
+    /// the canvas or the frame held, not both, and as many tiles kept as
+    /// the picture made wants. The pictures are the same.
+    pub fn set_small_memory(&mut self, small: bool) {
+        self.small = small;
+        if small {
+            (self.north, self.up) = (None, None);
+        } else {
+            self.tiles.set_limits(Limits::ROOMY);
+        }
+    }
+
+    /// The tiles kept at most for a north-up canvas and for a heading-up
+    /// frame, as the memory is: buffers of `tile_bytes` each.
+    pub fn tile_limits(&self) -> (usize, usize) {
+        if self.small {
+            (
+                Limits::small_north(self.cols, self.rows).buffers(),
+                Limits::small_up(UpFrame::of(self.panel).size).buffers(),
+            )
+        } else {
+            (Limits::ROOMY.buffers(), Limits::ROOMY.buffers())
+        }
+    }
+
+    /// The bytes of a tile kept.
+    pub fn tile_bytes(&self) -> usize {
+        TILE_BYTES
+    }
+
+    /// The buffers of tiles kept now.
+    pub fn tiles_now(&self) -> usize {
+        self.tiles.buffers()
+    }
+
+    /// The most buffers of tiles kept after any picture so far.
+    pub fn most_tiles(&self) -> usize {
+        self.most
+    }
+
+    /// The buffer of the north-up canvas, there to draw on: where memory
+    /// is short the frame's let go first, and the tiles kept those of a
+    /// canvas.
+    fn hold_north(&mut self) {
+        if self.small && self.north.is_none() {
+            self.up = None;
+            self.tiles
+                .set_limits(Limits::small_north(self.cols, self.rows));
+        }
+        if self.north.is_none() {
+            let size = (self.cols * TILE as u32, self.rows * TILE as u32);
+            self.north = Some(Buffer::new(size, self.turn));
+        }
+    }
+
+    /// The buffer of the heading-up frame, as `hold_north` the canvas's.
+    fn hold_up(&mut self) {
+        let size = UpFrame::of(self.panel).size;
+        if self.small && self.up.is_none() {
+            self.north = None;
+            self.tiles.set_limits(Limits::small_up(size));
+        }
+        if self.up.is_none() {
+            self.up = Some(Buffer::new(size, self.turn));
         }
     }
 
@@ -263,6 +341,11 @@ impl Offscreen {
     /// Tiles decoded so far, and of those in software.
     pub fn decoded(&self) -> (u32, u32) {
         (self.tiles.decoded, self.tiles.software)
+    }
+
+    /// Tiles swapped so far, and made by enlarging.
+    pub fn swapped(&self) -> (u32, u32) {
+        (self.tiles.swaps, self.tiles.enlarged)
     }
 
     /// The route simplified to the pixel of `zoom`, as the viewer draws it.
@@ -293,6 +376,7 @@ impl Offscreen {
     /// panel's window on it: what the viewer composes when the window
     /// leaves the canvas shown.
     pub fn north(&mut self, view: &View, scene: &Scene<'_>) -> Picture<'_> {
+        self.hold_north();
         let layout = Layout::around(view, self.panel, self.cols, self.rows);
         self.simplify(scene.route, view.zoom);
         let route = self
@@ -300,11 +384,12 @@ impl Offscreen {
             .as_ref()
             .map(|s| DrawnRoute::of(&s.points, &s.kept));
         let progress = scene.progress.map(|(step, at)| Progress::new(step, at));
+        let north = self.north.as_mut().expect("held");
         let started = Instant::now();
         let composed = viewer::render_north(
             &mut self.tiles,
             self.names.as_mut().filter(|_| self.with_names),
-            &mut self.north.surface(),
+            &mut north.surface(),
             &layout,
             scene.marker,
             route,
@@ -317,8 +402,9 @@ impl Offscreen {
             drawing: started.elapsed().saturating_sub(composed),
             swapped: false,
         };
+        self.most = self.most.max(self.tiles.buffers());
         let (x, y) = layout.window(view, self.panel).unwrap_or((0, 0));
-        self.north.picture((x, y, self.panel.0, self.panel.1), cost)
+        north.picture((x, y, self.panel.0, self.panel.1), cost)
     }
 
     /// The heading-up frame of `view` with `heading` up (x right, y
@@ -354,6 +440,7 @@ impl Offscreen {
             top,
         } = UpFrame::of(self.panel);
         let h = viewer::unit_up(heading);
+        self.hold_up();
         self.simplify(scene.route, view.zoom);
         let route = self
             .simple
@@ -361,10 +448,11 @@ impl Offscreen {
             .map(|s| DrawnRoute::of(&s.points, &s.kept));
         let progress = scene.progress.map(|(step, at)| Progress::new(step, at));
         let mut cost = UpCost::default();
+        let up = self.up.as_mut().expect("held");
         let held = viewer::render_up(
             &mut self.tiles,
             self.names.as_mut().filter(|_| self.with_names),
-            &mut self.up.surface(),
+            &mut up.surface(),
             view,
             h,
             scene.marker,
@@ -385,7 +473,7 @@ impl Offscreen {
             drawing: cost.draw,
             swapped: cost.swapped != 0,
         };
-        self.up
-            .picture((at.0, at.1, self.panel.0, self.panel.1), cost)
+        self.most = self.most.max(self.tiles.buffers());
+        up.picture((at.0, at.1, self.panel.0, self.panel.1), cost)
     }
 }

@@ -7,21 +7,28 @@
 //!
 //!     mapbench REGION_DIR [--size WxH] [--frames N] [--zoom Z]
 //!              [--at "LAT, LON"] [--track DRIVE.gpx] [--turn 0,90,270]
-//!              [--software]
+//!              [--software] [--small-memory]
 //!
 //! `REGION_DIR` is a region or a tile set (the folder with `map.toml`).
 //! `--size` is the part of the panel the map has, as the user sees it
 //! (1160x600: beside the side panel of a 1600 x 600 one). `--track` draws
 //! a drive's line as the route and puts the pictures along it. The tiles
 //! decode on the video engine when the kernel has its JPEG decoder,
-//! unless `--software`.
+//! unless `--software`. `--small-memory` has the map as a head unit short
+//! of memory has it (`map.small-memory`): the canvas or the frame held, not
+//! both, and as many tiles kept as the picture made wants.
 //!
 //! For each turn it says, in milliseconds a picture: a north-up canvas
 //! composed (what a pan costs each time the window leaves the canvas
 //! shown; moving the window on a canvas costs nothing here), and a
 //! heading-up frame with north, north-east and east up (each frame of a
 //! drive, where the marker has no plane of its own). The tiles are decoded
-//! before the pictures are timed; what decoding them took is said apart.
+//! before the pictures are timed; what decoding them took is said apart,
+//! and so is a tile that had to be decoded again while they were timed,
+//! not being kept. With `--track`, then the drive as it is shown: a
+//! heading-up frame every 400 ms of it along its own way, each tile
+//! decoded when it comes. At the end the most tiles kept, and the most
+//! memory the program had (VmHWM), to hold `--small-memory` against.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -47,7 +54,7 @@ fn main() {
     };
     if args.is_empty() || args[0].starts_with('-') {
         fail(
-            "usage: mapbench REGION_DIR [--size WxH] [--frames N] [--zoom Z] [--at \"LAT, LON\"] [--track DRIVE.gpx] [--turn 0,90,270] [--software]"
+            "usage: mapbench REGION_DIR [--size WxH] [--frames N] [--zoom Z] [--at \"LAT, LON\"] [--track DRIVE.gpx] [--turn 0,90,270] [--software] [--small-memory]"
                 .into(),
         );
     }
@@ -74,6 +81,7 @@ fn main() {
         })
         .collect();
     let engine = !args.iter().any(|a| a == "--software");
+    let small = args.iter().any(|a| a == "--small-memory");
     let set = lehu_map::TileSet::open(dir).unwrap_or_else(|e| fail(e));
     let zoom = arg(&args, "--zoom")
         .and_then(|z| z.parse().ok())
@@ -115,6 +123,17 @@ fn main() {
     drop(set);
     for turn in turns {
         let mut map = Offscreen::open(dir, size, turn, engine).unwrap_or_else(|e| fail(e));
+        map.set_small_memory(small);
+        let (north, up) = map.tile_limits();
+        let tile_bytes = map.tile_bytes();
+        let mib = |tiles: usize| (tiles * tile_bytes) as f64 / (1024.0 * 1024.0);
+        println!(
+            "turn {:>3}: {}up to {north} tiles kept north up ({:.1} MiB), {up} heading up ({:.1} MiB)",
+            turn.degrees(),
+            if small { "small memory, " } else { "" },
+            mib(north),
+            mib(up)
+        );
         let scene = |i: u32| {
             let (at, step) = place(i);
             Scene {
@@ -162,10 +181,10 @@ fn main() {
             },
             ms(started.elapsed())
         );
-        let say = |what: &str, sum: Cost, most: Duration, swapped: u32| {
-            let n = f64::from(frames);
+        let say = |what: &str, n: u32, sum: Cost, most: Duration, swapped: u32, again: u32| {
+            let n = f64::from(n);
             println!(
-                "turn {:>3}: {what:<24} {:6.2} ms ({:.2} tiles, {:.2} picture, {:.2} drawing over), {:.2} at most{}",
+                "turn {:>3}: {what:<24} {:6.2} ms ({:.2} tiles, {:.2} picture, {:.2} drawing over), {:.2} at most{}{}",
                 turn.degrees(),
                 ms(sum.whole()) / n,
                 ms(sum.tiles) / n,
@@ -174,6 +193,11 @@ fn main() {
                 ms(most),
                 if swapped > 0 {
                     format!("; {swapped} from swapped tiles")
+                } else {
+                    String::new()
+                },
+                if again > 0 {
+                    format!("; {again} tiles decoded")
                 } else {
                     String::new()
                 }
@@ -187,18 +211,87 @@ fn main() {
             *swapped += u32::from(c.swapped);
         };
         let (mut sum, mut most, mut swapped) = (Cost::default(), Duration::ZERO, 0);
+        let before = map.decoded().0;
         for i in 0..frames {
             let c = map.north(&view(i), &scene(i)).cost;
             add(&mut sum, &mut most, &mut swapped, c);
         }
-        say("north-up canvas", sum, most, swapped);
+        let again = map.decoded().0 - before;
+        say("north-up canvas", frames, sum, most, swapped, again);
         for (name, h) in ways {
             let (mut sum, mut most, mut swapped) = (Cost::default(), Duration::ZERO, 0);
+            let before = map.decoded().0;
             for i in 0..frames {
                 let c = map.up(&view(i), h, &scene(i)).cost;
                 add(&mut sum, &mut most, &mut swapped, c);
             }
-            say(&format!("heading up, {name}"), sum, most, swapped);
+            let again = map.decoded().0 - before;
+            say(
+                &format!("heading up, {name}"),
+                frames,
+                sum,
+                most,
+                swapped,
+                again,
+            );
         }
+        // The drive as it is shown: from its start, a frame every 400 ms
+        // along its own way, the tiles decoded as they come.
+        if let Some(t) = &track {
+            let n = u32::try_from(t.duration() / 400).unwrap_or(u32::MAX).max(1);
+            let (mut sum, mut most, mut swapped) = (Cost::default(), Duration::ZERO, 0);
+            let (before, swaps) = (map.decoded().0, map.swapped().0);
+            for i in 0..n {
+                let f = t.at(u64::from(i) * 400);
+                let view = View {
+                    zoom,
+                    x: f.x,
+                    y: f.y,
+                };
+                let scene = Scene {
+                    marker: Some(Marker::Arrow(f.x, f.y, f.heading)),
+                    route: line.as_deref(),
+                    progress: Some((f.step, (f.x, f.y))),
+                    cameras: None,
+                };
+                let c = map.up(&view, f.heading, &scene).cost;
+                add(&mut sum, &mut most, &mut swapped, c);
+            }
+            let again = map.decoded().0 - before;
+            say(
+                &format!("the drive, {n} frames"),
+                n,
+                sum,
+                most,
+                swapped,
+                again,
+            );
+            println!(
+                "turn {:>3}: the drive swapped {} tiles",
+                turn.degrees(),
+                map.swapped().0 - swaps
+            );
+        }
+        let (decoded, _) = map.decoded();
+        println!(
+            "turn {:>3}: {decoded} tiles decoded in all; at most {} kept at once ({:.1} MiB)",
+            turn.degrees(),
+            map.most_tiles(),
+            mib(map.most_tiles())
+        );
+    }
+    // The most memory the program had at once, as the kernel counted it.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
+    match peak {
+        Some(kb) => println!(
+            "peak memory (VmHWM): {:.1} MiB{}",
+            kb / 1024.0,
+            if small { ", small memory" } else { "" }
+        ),
+        None => println!("peak memory: /proc/self/status does not say"),
     }
 }

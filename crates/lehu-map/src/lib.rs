@@ -70,6 +70,8 @@ pub use viewer::{CAMERA_ZOOM, CameraMarks, Marker, Route, Turning, Viewer};
 pub use voice::{CameraWatch, Clip, Voice, camera_lead};
 
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
 mod store_tests;

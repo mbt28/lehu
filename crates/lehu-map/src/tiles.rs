@@ -54,6 +54,99 @@ const SWAPPED_AHEAD: usize = 2;
 /// The swapped tiles are let go when no frame wanted them for this long.
 const SWAPPED_IDLE: Duration = Duration::from_secs(30);
 
+/// Tiles decoded ahead along the route for one plan (crate::viewer) where
+/// memory is short: the road's next tiles, where there is room for 32.
+pub const SMALL_AHEAD: usize = 8;
+
+/// Buffers of tiles let go kept where memory is short: the one a tile
+/// decoded takes as another goes, and one more for a tile kept turned.
+const SMALL_SPARE: usize = 2;
+
+/// How many tiles are kept: `ROOMY`, the numbers above, or for a head
+/// unit short of memory (`map.small-memory`) what the pictures of its
+/// panel want, north up or heading up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Tiles kept decoded.
+    pub cached: usize,
+    /// Tiles kept a second time, swapped, besides one frame's own.
+    pub swapped: usize,
+    /// Buffers of tiles let go kept for the next decoded.
+    pub spare: usize,
+    /// `cached` is of the tiles and the swapped tiles together, and one
+    /// frame's own tiles are never among those that make way: the limit
+    /// is what a frame wants, where `ROOMY` has room to spare. More are
+    /// kept only while one frame wants more.
+    pub shared: bool,
+}
+
+/// Tiles in a row of the tiles a zoom out that `n` in a row are quarters
+/// of, at most.
+fn parents(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// The tiles `cols` x `rows` of them want kept while they are gathered:
+/// themselves and, past the set's last zoom, the tiles a zoom and two
+/// zooms out they are enlarged from.
+fn with_parents(cols: usize, rows: usize) -> usize {
+    let (pc, pr) = (parents(cols), parents(rows));
+    cols * rows + pc * pr + parents(pc) * parents(pr)
+}
+
+/// Tiles in a row, and in a column, that a heading-up frame of `frame`
+/// pixels lies on at most, whichever way it is turned: no side of its
+/// box on the map is longer than its diagonal, and a length lies on a
+/// tile more than it holds, and on one more when it starts in the middle
+/// of one. Six for the F1C200s's 864 x 640 (the 36 above), seven for the
+/// 1224 x 760 of a map 1160 x 600.
+pub(crate) fn frame_side(frame: (u32, u32)) -> usize {
+    let diagonal = (u64::from(frame.0).pow(2) + u64::from(frame.1).pow(2)).isqrt();
+    (diagonal / SIDE as u64) as usize + 2
+}
+
+impl Limits {
+    /// As many as a board with room keeps.
+    pub const ROOMY: Self = Self {
+        cached: CACHED,
+        swapped: SWAPPED,
+        spare: SPARE,
+        shared: false,
+    };
+
+    /// Where memory is short, while the map is north up: what a canvas
+    /// of `cols` x `rows` tiles is composed from, and the tiles decoded
+    /// ahead. 50 for the 6 x 4 of a map 1160 x 600.
+    pub fn small_north(cols: u32, rows: u32) -> Self {
+        Self {
+            cached: with_parents(cols as usize, rows as usize) + SMALL_AHEAD,
+            swapped: 0,
+            spare: SMALL_SPARE,
+            shared: true,
+        }
+    }
+
+    /// Where memory is short, while the map is heading up: what a frame
+    /// of `frame` pixels is turned from whichever way it lies, and the
+    /// tiles decoded ahead; the swapped tiles among them. 82 for the
+    /// frame of 1224 x 760 of a map 1160 x 600: seven tiles by seven at
+    /// 45 degrees, where upright it lies on six by four.
+    pub fn small_up(frame: (u32, u32)) -> Self {
+        let side = frame_side(frame);
+        Self {
+            cached: with_parents(side, side) + SMALL_AHEAD,
+            swapped: 0,
+            spare: SMALL_SPARE,
+            shared: true,
+        }
+    }
+
+    /// The buffers kept at most: tiles, swapped tiles and spare ones.
+    pub fn buffers(&self) -> usize {
+        self.cached + self.spare + if self.shared { 0 } else { self.swapped }
+    }
+}
+
 /// Tiles remembered as missing, besides: a few bytes each, kept apart so
 /// that a trip over empty land does not push decoded tiles out.
 const MISSING: usize = 256;
@@ -92,6 +185,12 @@ pub struct Tiles {
     /// How the panel's pictures lie in their buffers: every tile is kept
     /// turned so, and a canvas or a frame made of them lies so.
     turn: Rotate,
+    /// How many are kept.
+    limits: Limits,
+    /// A frame's tiles are being gathered (`held`), where the limit is
+    /// what a frame wants: those used after this are the frame's own and
+    /// do not make way.
+    gathering: Option<u64>,
     entries: Vec<Entry>,
     /// The buffers of tiles let go, for the next decoded: a tile's 96 KiB
     /// is above the allocator's mmap threshold, so a fresh one costs a
@@ -134,6 +233,8 @@ impl Tiles {
             lut: None,
             hw,
             turn: Rotate::None,
+            limits: Limits::ROOMY,
+            gathering: None,
             entries: Vec::with_capacity(CACHED + MISSING),
             spare: Vec::new(),
             clock: 0,
@@ -164,6 +265,81 @@ impl Tiles {
         if let Some(hw) = self.hw.as_mut() {
             hw.set_turn(turn);
         }
+    }
+
+    /// Keep as many tiles as `limits` says, from now on: those over it
+    /// that no frame used the longest are let go now.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+        if limits.shared {
+            self.trim(self.clock);
+        }
+        self.spare.truncate(limits.spare);
+    }
+
+    /// The buffers kept now: tiles, swapped tiles and spare ones.
+    pub fn buffers(&self) -> usize {
+        let kept: usize = self
+            .entries
+            .iter()
+            .map(|e| usize::from(e.pixels.is_some()) + usize::from(e.swapped.is_some()))
+            .sum();
+        kept + self.spare.len()
+    }
+
+    /// Where the swapped tiles count among the tiles kept
+    /// (`Limits::shared`): back within the limit, the swapped tiles no
+    /// frame used the longest first, then the tiles; never those used
+    /// after `before`, a frame's own. True when a tile went, and the
+    /// slots are others.
+    fn trim(&mut self, before: u64) -> bool {
+        let count = |entries: &[Entry]| {
+            (
+                entries.iter().filter(|e| e.pixels.is_some()).count(),
+                entries.iter().filter(|e| e.swapped.is_some()).count(),
+            )
+        };
+        let (mut tiles, mut swapped) = count(&self.entries);
+        let over = tiles + swapped > self.limits.cached;
+        while tiles + swapped > self.limits.cached {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.swapped.is_some() && e.used <= before)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else {
+                break;
+            };
+            if let Some(b) = self.entries[i].swapped.take() {
+                self.spared(b);
+            }
+            swapped -= 1;
+        }
+        let mut gone = false;
+        while tiles + swapped > self.limits.cached {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.pixels.is_some() && e.used <= before)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else {
+                break;
+            };
+            let old = self.entries.swap_remove(i);
+            for b in [old.pixels, old.swapped].into_iter().flatten() {
+                self.spared(b);
+            }
+            tiles -= 1;
+            gone = true;
+        }
+        if over {
+            give_back();
+        }
+        gone
     }
 
     /// A tile decoded upright, as it is kept: turned for a panel on its
@@ -203,21 +379,34 @@ impl Tiles {
                     swapped: None,
                 };
                 let kept = self.entries.iter().filter(|e| e.pixels.is_some()).count();
-                let full = if entry.pixels.is_some() {
-                    kept >= CACHED
-                } else {
+                let has = entry.pixels.is_some();
+                let full = if !has {
                     self.entries.len() - kept >= MISSING
+                } else if self.limits.shared {
+                    let swapped = self.entries.iter().filter(|e| e.swapped.is_some()).count();
+                    kept + swapped >= self.limits.cached
+                } else {
+                    kept >= self.limits.cached
                 };
-                if full {
-                    // The least recently used of its own kind makes way.
-                    let has = entry.pixels.is_some();
-                    let i = self
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| e.pixels.is_some() == has)
-                        .min_by_key(|(_, e)| e.used)
-                        .map_or(0, |(i, _)| i);
+                // The least recently used of its own kind makes way;
+                // where the limit is what a frame wants, none of the
+                // frame being gathered: without one to go, one more is
+                // kept.
+                let own = self.gathering.filter(|_| has && self.limits.shared);
+                let oldest = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.pixels.is_some() == has)
+                    .filter(|(_, e)| own.is_none_or(|g| e.used <= g))
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(i, _)| i);
+                let makes_way = match (full, own) {
+                    (false, _) => None,
+                    (true, None) => Some(oldest.unwrap_or(0)),
+                    (true, Some(_)) => oldest,
+                };
+                if let Some(i) = makes_way {
                     let old = std::mem::replace(&mut self.entries[i], entry);
                     for b in [old.pixels, old.swapped].into_iter().flatten() {
                         self.spared(b);
@@ -327,7 +516,7 @@ impl Tiles {
 
     /// A buffer let go, kept for the next tile if there is room.
     fn spared(&mut self, buffer: Box<[u8]>) {
-        if self.spare.len() < SPARE {
+        if self.spare.len() < self.limits.spare {
             self.spare.push(buffer);
         }
     }
@@ -472,7 +661,7 @@ impl Tiles {
         across: (i64, i64),
     ) -> nv12::Grid<'_> {
         let before = self.clock;
-        let slots = self.held(zoom, (tx, ty), cols, rows);
+        let mut slots = self.held(zoom, (tx, ty), cols, rows);
         let across = self.turn.way(across);
         let (along, down) = (across.0.abs(), across.1.abs());
         let (steep, near) = (down > along, 2 * down > along);
@@ -482,6 +671,9 @@ impl Tiles {
                 .is_some_and(|t| t.elapsed() >= SWAPPED_IDLE)
             {
                 self.drop_swapped();
+            }
+            if self.limits.shared && self.trim(before) {
+                slots = self.held(zoom, (tx, ty), cols, rows);
             }
             return self.laid_out(&slots, cols, rows, false);
         }
@@ -498,7 +690,14 @@ impl Tiles {
         // Over the limit: those no frame used the longest go, this
         // frame's own never.
         let mut kept = self.entries.iter().filter(|e| e.swapped.is_some()).count();
-        while kept > SWAPPED {
+        let most = if self.limits.shared {
+            // Of the one limit with the tiles.
+            let tiles = self.entries.iter().filter(|e| e.pixels.is_some()).count();
+            self.limits.cached.saturating_sub(tiles)
+        } else {
+            self.limits.swapped
+        };
+        while kept > most {
             let oldest = self
                 .entries
                 .iter()
@@ -514,6 +713,10 @@ impl Tiles {
             }
             kept -= 1;
         }
+        // Still over it: tiles that are not this frame's go too.
+        if self.limits.shared && self.trim(before) {
+            slots = self.held(zoom, (tx, ty), cols, rows);
+        }
         if !steep {
             return self.laid_out(&slots, cols, rows, false);
         }
@@ -525,9 +728,14 @@ impl Tiles {
     /// there is room: for a tile decoded ahead (`prefetch`). True when
     /// something was done.
     pub fn swap_ahead(&mut self, key: (u8, i64, i64)) -> bool {
-        if self.swap_wanted.is_none_or(|t| t.elapsed() >= SWAPPED_IDLE)
-            || self.entries.iter().filter(|e| e.swapped.is_some()).count() >= SWAPPED
-        {
+        let swapped = self.entries.iter().filter(|e| e.swapped.is_some()).count();
+        let room = if self.limits.shared {
+            let tiles = self.entries.iter().filter(|e| e.pixels.is_some()).count();
+            tiles + swapped < self.limits.cached
+        } else {
+            swapped < self.limits.swapped
+        };
+        if self.swap_wanted.is_none_or(|t| t.elapsed() >= SWAPPED_IDLE) || !room {
             return false;
         }
         match self.entries.iter().position(|e| e.key == key) {
@@ -577,6 +785,8 @@ impl Tiles {
             .flat_map(|r| (0..cols as i64).map(move |c| (tx + c, ty + r)))
             .map(|(x, y)| inside(zoom, x, y).then_some((zoom, x, y)))
             .collect();
+        // Where the limit is what a frame wants, this frame's own stay.
+        self.gathering = self.limits.shared.then_some(self.clock);
         // A tile taken in can push out one taken in before it when a frame
         // wants more than the cache keeps (enlarging takes the tiles a zoom
         // out in too): look again until every one is there.
@@ -595,6 +805,7 @@ impl Tiles {
                 break;
             }
         }
+        self.gathering = None;
         slots
     }
 
@@ -715,6 +926,18 @@ impl Tiles {
                 }
             }
         }
+    }
+}
+
+/// The memory of buffers let go given back to the system now. glibc
+/// keeps a freed tile's pages for the next one (96 KiB is under its mmap
+/// threshold), and where memory is short they are wanted elsewhere.
+fn give_back() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim gives the allocator's free pages back; nothing
+    // in use is touched.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
