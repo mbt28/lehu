@@ -312,6 +312,86 @@ fn the_engines_tiled_picture_comes_out_linear_in_the_limited_range() {
     assert_eq!(nv12::FULL_TO_LIMITED_C[255], 240);
 }
 
+/// A tile's worth of full-range samples, every level among them, no two
+/// rows or columns alike.
+pub(crate) fn engine_tile() -> Vec<u8> {
+    (0..256u32 * 256 * 3 / 2)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+/// A tile as the engine lays it out in plain rows: each row `pitch`
+/// bytes apart with rubbish after it, the chroma's rows from `chroma`.
+pub(crate) fn in_rows(tile: &[u8], pitch: usize, chroma: usize) -> Vec<u8> {
+    let mut src = vec![0xa5u8; chroma + pitch * 128];
+    for y in 0..256 {
+        src[y * pitch..y * pitch + 256].copy_from_slice(&tile[y * 256..(y + 1) * 256]);
+    }
+    for y in 0..128 {
+        let from = 65536 + y * 256;
+        src[chroma + y * pitch..chroma + y * pitch + 256].copy_from_slice(&tile[from..from + 256]);
+    }
+    src
+}
+
+/// A tile as the engine lays it out in 32 x 32 tiles.
+pub(crate) fn in_tiles(tile: &[u8]) -> Vec<u8> {
+    let mut tiled = vec![0u8; tile.len()];
+    for (base, rows) in [(0usize, 256usize), (65536, 128)] {
+        for y in 0..rows {
+            for x in 0..256 {
+                let at = ((y / 32) * 8 + x / 32) * 1024 + (y % 32) * 32 + x % 32;
+                tiled[base + at] = tile[base + y * 256 + x];
+            }
+        }
+    }
+    tiled
+}
+
+/// The rows an engine may give a 256 pixel tile in: as long as the
+/// tile's (the F133: 256 is a multiple of 16), and longer and more of
+/// them, as an engine rounds another size up. Pitch, and where the chroma
+/// begins.
+pub(crate) const ENGINE_ROWS: [(usize, usize); 3] =
+    [(256, 65536), (272, 272 * 272), (320, 320 * 256)];
+
+#[test]
+fn the_engines_picture_in_plain_rows_comes_out_as_the_tiled_one_does() {
+    use crate::hw::{Layout as Engine, to_tile};
+    let tile = engine_tile();
+    assert!((0..=255u8).all(|v| tile.contains(&v)));
+    let tiled = in_tiles(&tile);
+    let made = |src: &[u8], layout: Engine, full: bool| {
+        let mut out = vec![0u8; tile.len()];
+        to_tile(src, layout, 256, full, &mut out);
+        out
+    };
+    let st12 = Engine::Tiled { luma: 65536 };
+    // The tiled picture, as ever: untiled, in the limited range.
+    let mut untiled = vec![0u8; tile.len()];
+    untile(&tiled, 256, 65536, &mut untiled);
+    assert!(made(&tiled, st12, false) == untiled);
+    assert!(made(&tiled, st12, true) == tile);
+    for (pitch, chroma) in ENGINE_ROWS {
+        let src = in_rows(&tile, pitch, chroma);
+        let linear = Engine::Linear { pitch, chroma };
+        // Full range, as a display that is told the range takes it: the
+        // picture as it is, none of the rubbish past its rows.
+        assert!(made(&src, linear, true) == tile, "{pitch}");
+        // Limited: each level through the tables, as the tiled picture's.
+        let limited = made(&src, linear, false);
+        assert!(limited == untiled, "{pitch}");
+        for (i, (&got, &was)) in limited.iter().zip(&tile).enumerate() {
+            let map = if i < 65536 {
+                &nv12::FULL_TO_LIMITED_Y
+            } else {
+                &nv12::FULL_TO_LIMITED_C
+            };
+            assert_eq!(got, map[usize::from(was)], "{pitch}: byte {i}");
+        }
+    }
+}
+
 #[test]
 fn colours_convert_to_the_limited_range() {
     assert_eq!(ycc([0, 0, 0]), (16, 128, 128));

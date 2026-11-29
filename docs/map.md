@@ -691,9 +691,18 @@ halo.
 
 The canvas is NV12, the video plane's own format, so the display does
 the colour conversion. Tiles are decoded by the video engine when the
-kernel's cedrus driver has JPEG support, then copied out of its tiled
-layout; a cold tile costs about 3.5 ms on the F1C200s all told, from the
-card to the canvas. A tile's buffer is reused from one let go rather than
+kernel's cedrus driver has JPEG support. The picture comes back as NV12
+in whichever layout the engine writes: in 32 x 32 tiles on the F1C200s,
+untiled as it is copied out, or in plain rows on the F133 (rows a
+multiple of 16 bytes apart, the chroma after as many rows), taken as
+they are. A picture in rows has its buffer asked for as cached memory
+(`V4L2_MEMORY_FLAG_NON_COHERENT`); where the kernel grants that (the
+F133: a tile is read in 0.13 ms instead of 2) the picture is read where
+it lies. Where it does not, and on the F1C200s, whose buffer is uncached,
+the picture is copied out whole first. Either way the
+JPEG's full-range levels are left as they are when the video plane has
+`COLOR_RANGE`, and mapped to the limited range otherwise. A cold tile
+costs about 3.5 ms on the F1C200s all told, from the card to the canvas. A tile's buffer is reused from one let go rather than
 allocated anew, and while nothing is to be shown, the tiles the drive
 will want next are decoded ahead (the route for the next 1.5 km at the
 zoom shown, or 800 m along the heading without a route), so a frame finds

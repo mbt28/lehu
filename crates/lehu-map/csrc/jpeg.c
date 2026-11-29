@@ -6,9 +6,19 @@
  *
  * A memory-to-memory device, single-planar: the whole file is queued on
  * OUTPUT (no media request: the kernel parses the headers itself), the
- * picture comes back on CAPTURE as NV12 in 32 x 32 tiles (ST12). One buffer
- * each way, one picture at a time. Baseline 8-bit 4:2:0 only: anything
- * else comes back with the error flag, and the caller decodes it itself.
+ * picture comes back on CAPTURE as NV12, in 32 x 32 tiles (ST12) on the
+ * engines that write it so (the F1C200s), in plain rows on the others (the
+ * F133): whichever the driver has. One buffer each way, one picture at a
+ * time. Baseline 8-bit only, 4:2:0 on the F1C200s: anything the engine
+ * will not take comes back with the error flag, and the caller decodes it
+ * itself.
+ *
+ * A picture in plain rows has its CAPTURE buffer asked for as cached
+ * memory (V4L2_MEMORY_FLAG_NON_COHERENT): where the kernel grants it, the
+ * picture is read from the mapping as fast as from any memory. Where it
+ * does not, and for a picture in tiles always (the F1C200s, as before),
+ * the mapping is uncached and the caller copies the picture out whole
+ * before reading it.
  *
  * Written in C so the kernel's own header lays out the structures (struct
  * v4l2_buffer holds a timeval, whose size the ioctl numbers encode).
@@ -31,6 +41,9 @@
 #ifndef V4L2_PIX_FMT_NV12_32L32
 #define V4L2_PIX_FMT_NV12_32L32 v4l2_fourcc('S', 'T', '1', '2')
 #endif
+#ifndef V4L2_MEMORY_FLAG_NON_COHERENT
+#define V4L2_MEMORY_FLAG_NON_COHERENT (1 << 0)
+#endif
 
 /* How long a picture may take: a tile takes about a millisecond. */
 #define DECODE_TIMEOUT_MS 500
@@ -42,6 +55,13 @@ struct lehu_jpeg {
 	void *out;
 	size_t out_len;
 	uint32_t width, height, luma_pitch, luma_size;
+	/* The picture's rows are plain (NV12), not in tiles (ST12): `luma_pitch`
+	 * bytes apart, the chroma's from byte `luma_size`. */
+	int linear;
+	/* The CAPTURE mapping is cached memory. */
+	int cached;
+	/* The picture's bytes in the CAPTURE buffer. */
+	size_t picture;
 };
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -108,30 +128,69 @@ static int set_formats(struct lehu_jpeg *j, uint32_t max_input)
 	f.fmt.pix.width = j->width;
 	f.fmt.pix.height = j->height;
 	r = xioctl(j->fd, VIDIOC_S_FMT, &f);
+	if (r == 0 && f.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12_32L32) {
+		if (f.fmt.pix.width != j->width || f.fmt.pix.height != j->height)
+			return -EINVAL;
+		/* Tiles of 32 x 32: the luma's whole tiles, then the chroma's. */
+		j->luma_pitch = (j->width + 31) & ~31u;
+		j->luma_size = j->luma_pitch * ((j->height + 31) & ~31u);
+		j->picture = (size_t)j->luma_size + j->luma_size / 2;
+		return 0;
+	}
+	/* No tiles on this engine: what it has instead, which must be NV12 in
+	 * plain rows. Its rows may be longer than the picture's and there may
+	 * be more of them (both rounded up to 16); the chroma follows them.
+	 * Asked for by name first, should the driver have more than one; what
+	 * it then says it has is what counts. */
+	memset(&f, 0, sizeof(f));
+	f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+	f.fmt.pix.width = j->width;
+	f.fmt.pix.height = j->height;
+	xioctl(j->fd, VIDIOC_S_FMT, &f);
+	memset(&f, 0, sizeof(f));
+	f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	r = xioctl(j->fd, VIDIOC_G_FMT, &f);
 	if (r < 0)
 		return r;
-	if (f.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12_32L32 || f.fmt.pix.width != j->width ||
-	    f.fmt.pix.height != j->height)
+	if (f.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12 || f.fmt.pix.width < j->width ||
+	    f.fmt.pix.height < j->height || f.fmt.pix.bytesperline < f.fmt.pix.width ||
+	    f.fmt.pix.bytesperline > 16384 || f.fmt.pix.height > 16384)
 		return -EINVAL;
-	/* Tiles of 32 x 32: the luma's whole tiles, then the chroma's. */
-	j->luma_pitch = (j->width + 31) & ~31u;
-	j->luma_size = j->luma_pitch * ((j->height + 31) & ~31u);
+	j->linear = 1;
+	j->luma_pitch = f.fmt.pix.bytesperline;
+	j->luma_size = j->luma_pitch * f.fmt.pix.height;
+	j->picture = (size_t)j->luma_size + (size_t)j->luma_pitch * ((j->height + 1) / 2);
 	return 0;
 }
 
-/* One MMAP buffer on queue `type`, mapped. */
-static int map_buffer(int fd, uint32_t type, void **ptr, size_t *len)
+/* One MMAP buffer on queue `type`, mapped. With `cached`, asked for as
+ * cached memory, and `*cached` says whether the kernel granted it (it
+ * echoes the flag); a kernel that refuses the request outright is asked
+ * again without. */
+static int map_buffer(int fd, uint32_t type, void **ptr, size_t *len, int *cached)
 {
 	struct v4l2_requestbuffers rb;
 	memset(&rb, 0, sizeof(rb));
 	rb.count = 1;
 	rb.type = type;
 	rb.memory = V4L2_MEMORY_MMAP;
+	if (cached)
+		rb.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
 	int r = xioctl(fd, VIDIOC_REQBUFS, &rb);
+	if (r < 0 && cached) {
+		memset(&rb, 0, sizeof(rb));
+		rb.count = 1;
+		rb.type = type;
+		rb.memory = V4L2_MEMORY_MMAP;
+		r = xioctl(fd, VIDIOC_REQBUFS, &rb);
+	}
 	if (r < 0)
 		return r;
 	if (rb.count < 1)
 		return -ENOMEM;
+	if (cached)
+		*cached = (rb.flags & V4L2_MEMORY_FLAG_NON_COHERENT) != 0;
 	struct v4l2_buffer b;
 	memset(&b, 0, sizeof(b));
 	b.type = type;
@@ -200,10 +259,11 @@ struct lehu_jpeg *lehu_jpeg_open(uint32_t width, uint32_t height, uint32_t max_i
 	j->height = height;
 	int r = set_formats(j, max_input);
 	if (r == 0)
-		r = map_buffer(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, &j->in, &j->in_len);
+		r = map_buffer(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, &j->in, &j->in_len, NULL);
 	if (r == 0)
-		r = map_buffer(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &j->out, &j->out_len);
-	if (r == 0 && j->out_len < j->luma_size + j->luma_size / 2)
+		r = map_buffer(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &j->out, &j->out_len,
+			       j->linear ? &j->cached : NULL);
+	if (r == 0 && j->out_len < j->picture)
 		r = -EINVAL;
 	int t = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	if (r == 0)
@@ -220,10 +280,21 @@ struct lehu_jpeg *lehu_jpeg_open(uint32_t width, uint32_t height, uint32_t max_i
 	return j;
 }
 
-/* Bytes of luma (32-tiled) at the start of a picture; the chroma follows. */
+/* Bytes of luma at the start of a picture (32-tiled, or its rows with
+ * whatever the engine rounds them up to); the chroma follows. */
 uint32_t lehu_jpeg_luma_size(const struct lehu_jpeg *j)
 {
 	return j->luma_size;
+}
+
+/* How the picture lies in its buffer: `*linear` 1 for plain rows
+ * `*pitch` bytes apart (0: 32 x 32 tiles), `*cached` 1 when the mapping is
+ * cached memory, which may be read where it is. */
+void lehu_jpeg_layout(const struct lehu_jpeg *j, int *linear, uint32_t *pitch, int *cached)
+{
+	*linear = j->linear;
+	*pitch = j->luma_pitch;
+	*cached = j->cached;
 }
 
 static int dequeue(int fd, uint32_t type, uint32_t *flags)
@@ -240,10 +311,11 @@ static int dequeue(int fd, uint32_t type, uint32_t *flags)
 
 /*
  * Decode the `len` bytes at `data`. On success `*out` points at the
- * picture (ST12, `*out_len` bytes, valid until the next call), and the
- * mapping is uncached: copy it out whole before reading it. -EBADMSG when
- * the engine would not decode this file (a progressive or 4:4:4 one, or
- * a corrupt one): decode it some other way.
+ * picture (`*out_len` bytes, laid out as `lehu_jpeg_layout` says, valid
+ * until the next call); unless the mapping is cached, copy it out whole
+ * before reading it. -EBADMSG when the engine would not decode this file
+ * (a progressive one, one in a sampling it does not take, or a corrupt
+ * one): decode it some other way.
  */
 int lehu_jpeg_decode(struct lehu_jpeg *j, const uint8_t *data, size_t len, const uint8_t **out,
 		     size_t *out_len)
@@ -299,6 +371,6 @@ int lehu_jpeg_decode(struct lehu_jpeg *j, const uint8_t *data, size_t len, const
 	if (flags & V4L2_BUF_FLAG_ERROR)
 		return -EBADMSG;
 	*out = j->out;
-	*out_len = j->luma_size + j->luma_size / 2;
+	*out_len = j->picture;
 	return 0;
 }
