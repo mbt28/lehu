@@ -356,8 +356,8 @@ impl Dumb {
                     w,
                 )
             };
-            for (d, s) in to.iter_mut().zip(from.chunks_exact(2)) {
-                *d = ayuv(u16::from_le_bytes([s[0], s[1]])).to_le();
+            for (d, s) in to.iter_mut().zip(from.as_chunks::<2>().0) {
+                *d = ayuv(u16::from_le_bytes(*s)).to_le();
             }
         }
         true
