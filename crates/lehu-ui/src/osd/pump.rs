@@ -75,14 +75,24 @@ impl<H: Host> State<H> {
             bridge.set_fps_label(SharedString::from(label));
             bridge.set_fps_choice(i32::from(fps >= 60));
         }
+        let tiers = self.host.android_tiers().clamp(1, 3);
         let resolution = (
             self.resolution_index(),
-            self.host.android_tiers().clamp(1, 3) as i32,
+            tiers as i32,
+            self.host.android_auto_tier().clamp(1, tiers),
         );
         if Some(resolution) != self.p_resolution {
             self.p_resolution = Some(resolution);
             bridge.set_resolution_choice(resolution.0);
             bridge.set_resolution_tiers(resolution.1);
+            // Auto says which size it is on this panel.
+            let detail = match (resolution.0, resolution.2) {
+                (0, 3) => "Auto: 1080p",
+                (0, 2) => "Auto: 720p",
+                (0, _) => "Auto: 480p",
+                _ => "",
+            };
+            bridge.set_resolution_detail(SharedString::from(detail));
         }
         let map = &self.host.settings().map;
         let cursor = (

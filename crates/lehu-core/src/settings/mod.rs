@@ -199,7 +199,8 @@ pub struct CarPlay {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct AndroidAuto {
-    /// 1 = 800x480, 2 = 1280x720, 3 = 1920x1080.
+    /// 0 = auto, the smallest that covers the panel; 1 = 800x480,
+    /// 2 = 1280x720, 3 = 1920x1080.
     pub resolution: u32,
     pub fps: u32,
     pub dpi: u32,
@@ -513,7 +514,7 @@ impl Default for CarPlay {
 impl Default for AndroidAuto {
     fn default() -> Self {
         Self {
-            resolution: 1,
+            resolution: 0,
             fps: 30,
             dpi: 120,
             vendor_id: 0,
@@ -707,7 +708,7 @@ impl Settings {
         clamp(
             "android-auto.resolution",
             &mut self.android_auto.resolution,
-            1,
+            0,
             3,
         );
         clamp("android-auto.fps", &mut self.android_auto.fps, 30, 60);

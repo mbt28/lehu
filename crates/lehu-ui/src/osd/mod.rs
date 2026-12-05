@@ -325,7 +325,7 @@ struct State<H> {
     p_clock: Option<Option<u32>>,
     clock_due: u64,
     p_fps: Option<u32>,
-    p_resolution: Option<(i32, i32)>,
+    p_resolution: Option<(i32, i32, u32)>,
     /// The hardware cursor rows as shown: there, on, the size's option.
     p_cursor: Option<(bool, bool, i32)>,
     /// The mouse rows as shown: there, on, auto-hide.

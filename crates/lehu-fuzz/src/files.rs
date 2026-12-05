@@ -66,7 +66,7 @@ fn in_range(s: &Settings) -> Result<(), String> {
         s.audio.volume.is_none_or(|v| v <= settings::VOLUME_MAX),
         || "volume out of range".into(),
     )?;
-    ensure((1..=3).contains(&s.android_auto.resolution), || {
+    ensure((0..=3).contains(&s.android_auto.resolution), || {
         "resolution out of range".into()
     })?;
     ensure((0.0..=10.0).contains(&s.audio.fade), || {

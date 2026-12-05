@@ -89,8 +89,9 @@ export global Bridge {
     in property <int> night-choice;           // 0 Day, 1 Night, 2 Auto
     in property <string> fps-label;           // "30 fps" / "60 fps"
     in property <int> fps-choice;             // 0 30 fps, 1 60 fps
-    in property <int> resolution-choice;      // 0 480p, 1 720p, 2 1080p
-    in property <int> resolution-tiers: 3;    // how many of them the decoder takes
+    in property <int> resolution-choice;      // 0 Auto, 1 480p, 2 720p, 3 1080p
+    in property <int> resolution-tiers: 3;    // how many of the sizes the decoder takes
+    in property <string> resolution-detail;   // with Auto: "Auto: 1080p"
     in property <string> volume-label;        // "60%" / "Muted"
     in property <int> volume-level;           // 0..100
     in property <bool> volume-muted;
@@ -1022,6 +1023,7 @@ component LevelRow inherits RowBase {
 component SegmentRow inherits RowBase {
     in property <string> icon;
     in property <string> label;
+    in property <string> detail;
     in property <[string]> options;
     in property <int> current;                // the one in force
     in property <bool> choosing;
@@ -1037,7 +1039,7 @@ component SegmentRow inherits RowBase {
         padding-bottom: 10px;
         spacing: 16px;
         RowIcon { kind: root.icon; }
-        RowText { label: root.label; }
+        RowText { label: root.label; detail: root.detail; }
         Rectangle {
             width: root.options.length * root.seg-w + 8px;
             border-radius: 10px;
@@ -2694,7 +2696,9 @@ component ScreenVideo inherits ListPage {
         ring-key: "resolution";
         icon: "video";
         label: "Resolution";
-        options: Bridge.resolution-tiers > 2 ? ["480p", "720p", "1080p"] : ["480p", "720p"];
+        detail: Bridge.resolution-detail;
+        options: Bridge.resolution-tiers > 2 ? ["Auto", "480p", "720p", "1080p"] : ["Auto", "480p", "720p"];
+        seg-w: 84px;
         current: Bridge.resolution-choice;
         choosing: Bridge.pick == 21;
         choice: Bridge.pick-choice;

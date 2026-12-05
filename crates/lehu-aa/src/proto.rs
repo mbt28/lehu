@@ -652,7 +652,8 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
 pub struct Offer {
     /// 1 = 800x480, 2 = 1280x720, 3 = 1920x1080; the only sizes the
     /// protocol knows, as its video configuration carries an enum, not a
-    /// width and height.
+    /// width and height. 0, the setting's auto, until `fit` has chosen
+    /// one for the panel (`auto_tier`).
     pub resolution: u32,
     /// One video configuration each, in this order; the phone picks one.
     pub codecs: [Option<Codec>; 2],
@@ -698,6 +699,22 @@ fn margins_for(tier: u32, panel: Option<(u32, u32)>) -> (u32, u32) {
     }
 }
 
+/// What the resolution setting's auto means on a panel: the smallest tier
+/// whose content area (the tier less the panel's margins) covers the panel
+/// both ways, the largest when none does. 480p without a panel.
+pub fn auto_tier(panel: Option<(u32, u32)>) -> u32 {
+    let Some((pw, ph)) = panel else {
+        return 1;
+    };
+    (1..=3)
+        .find(|&tier| {
+            let (w, h) = tier_size(tier);
+            let (mw, mh) = margins_for(tier, panel);
+            w - mw >= pw && h - mh >= ph
+        })
+        .unwrap_or(3)
+}
+
 /// The pixel size of a resolution tier.
 fn tier_size(tier: u32) -> (u32, u32) {
     match tier {
@@ -728,13 +745,13 @@ impl Offer {
     /// The pixel size behind the resolution setting: the picture the
     /// phone sends.
     pub fn size(&self) -> (u32, u32) {
-        tier_size(self.resolution)
+        tier_size(self.resolution_type() as u32)
     }
 
     /// The width and height margins sent with the video configuration;
     /// (0, 0) unless the panel's shape is far from the picture's.
     pub fn margins(&self) -> (u32, u32) {
-        margins_for(self.resolution, self.panel)
+        margins_for(self.resolution_type() as u32, self.panel)
     }
 
     /// The part of the picture the phone draws into, and the part shown:
@@ -771,7 +788,8 @@ impl Offer {
         match self.resolution {
             3 => 3,
             2 => 2,
-            _ => 1,
+            1 => 1,
+            _ => auto_tier(self.panel) as i32,
         }
     }
 
@@ -790,8 +808,9 @@ impl Offer {
     }
 
     /// Fit the video to what the system decodes: the codecs from the
-    /// probe and `display.codec`, and the resolution setting lowered to
-    /// the largest tier every offered decoder takes. A codec offered with
+    /// probe and `display.codec`, and the resolution setting (auto: the
+    /// panel's tier) lowered to the largest tier every offered decoder
+    /// takes. A codec offered with
     /// no decoder behind it (H.264 as the baseline) holds nothing down.
     pub fn fit(&mut self, caps: &Caps, wanted: VideoCodec) {
         let list = decodable(caps, wanted);
@@ -1092,6 +1111,37 @@ mod tests {
         // Never more than three quarters, whatever the panel.
         assert_eq!(on_panel(1, (4000, 100)).margins(), (0, 360));
         assert_eq!(on_panel(1, (0, 0)).margins(), (0, 0));
+    }
+
+    #[test]
+    fn auto_is_the_smallest_tier_that_covers_the_panel() {
+        for (panel, tier) in [
+            ((800, 480), 1),
+            ((1024, 600), 2),
+            ((1280, 720), 2),
+            // 720p shows 1280x480 there, 1080p 1920x720.
+            ((1600, 600), 3),
+            ((1920, 1080), 3),
+            // Nothing covers it: the largest.
+            ((3840, 2160), 3),
+            ((480, 272), 1),
+        ] {
+            assert_eq!(auto_tier(Some(panel)), tier, "{panel:?}");
+        }
+        assert_eq!(auto_tier(None), 1);
+        // Chosen by `fit`, and lowered by it as any choice is.
+        let f1c = decoders(&[(lehu_video::Format::H264, Some((1920, 1088)))]);
+        let mut o = on_panel(0, (1600, 600));
+        assert_eq!((o.size(), o.margins()), ((1920, 1080), (0, 360)));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (3, (0, 180, 1920, 720)));
+        let small = decoders(&[(lehu_video::Format::H264, Some((1280, 720)))]);
+        let mut o = on_panel(0, (1600, 600));
+        o.fit(&small, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (2, (0, 120, 1280, 480)));
+        let mut o = on_panel(0, (800, 480));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.margins()), (1, (0, 0)));
     }
 
     #[test]

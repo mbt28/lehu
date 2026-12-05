@@ -859,19 +859,27 @@ fn the_resolution_row_offers_what_the_decoder_takes() {
     let b = osd.ui.global::<Bridge<'_>>();
     assert_eq!(
         (b.get_resolution_choice(), b.get_resolution_tiers()),
-        (1, 2)
+        (2, 2)
     );
     assert_eq!(round(&mut osd), ["back", "night", "fps", "resolution"]);
     pick_press(&mut osd, 21);
-    assert_eq!(pick(&osd), (21, 1));
+    assert_eq!(pick(&osd), (21, 2));
     press(&mut osd, OsdKey::Next);
-    assert_eq!(pick(&osd), (21, 1));
+    assert_eq!(pick(&osd), (21, 2));
     // Taking the one shown writes what is in force.
     press(&mut osd, OsdKey::Ok);
     assert_eq!(
         osd.host().persisted("android-auto.resolution"),
         Some(&toml::Value::Integer(2))
     );
+    // Auto on a wide panel, which the decoder holds to 720p.
+    let mut host = TestHost::new();
+    host.android_tiers = 2;
+    host.android_auto_tier = 3;
+    let osd = self::osd(host);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_resolution_choice(), 0);
+    assert_eq!(b.get_resolution_detail().as_str(), "Auto: 720p");
     // One size only: nothing to choose, no row.
     let mut host = TestHost::new();
     host.android_tiers = 1;
@@ -909,34 +917,50 @@ fn the_video_rows_cycle_the_frame_rate_and_the_fast_switch() {
         Some(&toml::Value::Integer(30))
     );
     assert_eq!(osd.ui.global::<Bridge<'_>>().get_fps_choice(), 0);
-    // The resolution the same way: a tap on 1080p takes it.
+    // The resolution the same way. Auto as shipped, and the row says
+    // which size that is here; a tap on 1080p takes it.
     let b = osd.ui.global::<Bridge<'_>>();
     assert_eq!(
         (b.get_resolution_choice(), b.get_resolution_tiers()),
         (0, 3)
     );
+    assert_eq!(b.get_resolution_detail().as_str(), "Auto: 480p");
     b.invoke_pick_press(21);
-    b.invoke_pick_option(2);
+    b.invoke_pick_option(3);
     tick(&mut osd);
     assert_eq!(
         osd.host().persisted("android-auto.resolution"),
         Some(&toml::Value::Integer(3))
     );
     assert_eq!(pick(&osd).0, 0);
-    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 2);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_resolution_choice(), 3);
+    assert_eq!(b.get_resolution_detail().as_str(), "");
     // By the knob: it starts on the one in force and stops at the ends.
     pick_press(&mut osd, 21);
-    assert_eq!(pick(&osd), (21, 2));
+    assert_eq!(pick(&osd), (21, 3));
     press(&mut osd, OsdKey::Next);
-    assert_eq!(pick(&osd), (21, 2));
+    assert_eq!(pick(&osd), (21, 3));
     press(&mut osd, OsdKey::Prev);
-    assert_eq!(pick(&osd), (21, 1));
+    assert_eq!(pick(&osd), (21, 2));
     press(&mut osd, OsdKey::Ok);
     assert_eq!(
         osd.host().persisted("android-auto.resolution"),
         Some(&toml::Value::Integer(2))
     );
-    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 1);
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 2);
+    // Back to Auto, the first.
+    pick_press(&mut osd, 21);
+    for _ in 0..4 {
+        press(&mut osd, OsdKey::Prev);
+    }
+    assert_eq!(pick(&osd), (21, 0));
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.resolution"),
+        Some(&toml::Value::Integer(0))
+    );
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 0);
     osd.ui
         .global::<Bridge<'_>>()
         .invoke_camera_fastswitch_toggle();

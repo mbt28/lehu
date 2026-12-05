@@ -74,7 +74,11 @@ ultra = true
 
 [android-auto]
 # 1 = 800x480, 2 = 1280x720, 3 = 1920x1080; the protocol carries only these.
-resolution = 1
+# 0 = auto: the smallest of them whose shown part covers the panel (480p on
+# 800x480, 720p on 1024x600 and 1280x720, 1080p on 1920x1080 and 1600x600),
+# the largest when none does. Whichever is chosen is lowered to what the
+# decoder takes. A larger picture needs more of the decoder's memory.
+resolution = 0
 fps = 30
 dpi = 120
 # 0 = any phone that answers AOAP; set both to pin one.

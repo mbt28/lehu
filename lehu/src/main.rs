@@ -173,9 +173,14 @@ fn decoders(paths: &Paths) -> ExitCode {
     let (w, h) = offer.size();
     let codecs: Vec<&str> = offer.codecs().map(lehu_video::Codec::name).collect();
     println!(
-        "android auto: {} at {w}x{h} (android-auto.resolution = {})",
+        "android auto: {} at {w}x{h} (android-auto.resolution = {}{})",
         codecs.join(" then "),
-        s.android_auto.resolution
+        s.android_auto.resolution,
+        if s.android_auto.resolution == 0 {
+            ", auto: by the panel when LEHU runs"
+        } else {
+            ""
+        }
     );
     ExitCode::SUCCESS
 }

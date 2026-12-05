@@ -599,6 +599,10 @@ pub trait Host {
     fn android_tiers(&self) -> u32 {
         3
     }
+    /// The resolution Auto means on this panel, within `android_tiers`.
+    fn android_auto_tier(&self) -> u32 {
+        1
+    }
     /// The display has a hardware cursor for the map's position arrow:
     /// Settings > Map offers it.
     fn map_cursor_available(&self) -> bool {

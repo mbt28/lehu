@@ -42,7 +42,7 @@ pub(super) enum Pick {
     Country,
     /// The phone's frame rate (Video).
     Fps,
-    /// The phone's resolution (Video): 480p, 720p, 1080p.
+    /// The phone's resolution (Video): Auto, 480p, 720p, 1080p.
     Resolution,
     /// The map's region (Settings > Map).
     Region,
@@ -229,12 +229,11 @@ impl<H: Host> State<H> {
         }
     }
 
-    /// The Resolution row's option in force: the setting, or the largest
-    /// the decoder takes when the setting is beyond it.
+    /// The Resolution row's option in force: Auto first, then the sizes;
+    /// the largest the decoder takes when the setting is beyond it.
     pub(super) fn resolution_index(&self) -> i32 {
         let tiers = self.host.android_tiers().clamp(1, 3);
-        let tier = self.host.settings().android_auto.resolution.clamp(1, tiers);
-        tier as i32 - 1
+        self.host.settings().android_auto.resolution.min(tiers) as i32
     }
 
     /// How many options the picking row has side by side.
@@ -242,7 +241,7 @@ impl<H: Host> State<H> {
         match self.pick {
             Pick::Device => self.device_options(),
             Pick::Band | Pick::Fps => 2,
-            Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32,
+            Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32 + 1,
             Pick::Width => self.ap_widths().len() as i32,
             _ if self.pick.listed() => self.pick_list.len() as i32,
             _ => 3,
@@ -326,7 +325,7 @@ impl<H: Host> State<H> {
                     }
                 }
                 Pick::Resolution => {
-                    let want = i64::from(taken.clamp(0, 2)) + 1;
+                    let want = i64::from(taken.clamp(0, 3));
                     if i64::from(self.host.settings().android_auto.resolution) != want {
                         self.persist("android-auto.resolution", Value::Integer(want));
                     }

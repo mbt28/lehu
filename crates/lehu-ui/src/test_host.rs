@@ -65,6 +65,8 @@ pub struct TestHost {
     pub settings: Settings,
     /// The largest Android Auto resolution the decoder takes.
     pub android_tiers: u32,
+    /// The resolution Auto means on the panel.
+    pub android_auto_tier: u32,
     pub user: UserFile,
     pub calls: Vec<Call>,
 
@@ -177,6 +179,7 @@ impl TestHost {
         Self {
             settings: loaded.settings,
             android_tiers: 3,
+            android_auto_tier: 1,
             user: loaded.user,
             calls: Vec::new(),
             status: String::new(),
@@ -499,6 +502,10 @@ impl Host for TestHost {
 
     fn android_tiers(&self) -> u32 {
         self.android_tiers
+    }
+
+    fn android_auto_tier(&self) -> u32 {
+        self.android_auto_tier
     }
 
     fn mouse_available(&self) -> bool {

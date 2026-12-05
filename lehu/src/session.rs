@@ -143,6 +143,9 @@ pub struct Driver {
     /// `display.codec` as the driver started with it: what the offer is
     /// fitted to again when the resolution changes.
     android_codec: lehu_core::settings::VideoCodec,
+    /// `android-auto.resolution` as chosen (0 auto), for the log: the
+    /// offer holds what came of it.
+    android_resolution: u32,
     /// When the driver started: an accessory seen in the first moments
     /// was left behind by an earlier run and is reset, not started on.
     started_at: u64,
@@ -234,6 +237,23 @@ pub struct Driver {
     held_for_update: bool,
 }
 
+/// The resolution chosen and the one applied, for the log: "auto, 1080p
+/// (1920x1080)".
+fn resolution_words(choice: u32, offer: &lehu_aa::proto::Offer) -> String {
+    let name = |tier| match tier {
+        0 => "auto",
+        1 => "480p",
+        2 => "720p",
+        _ => "1080p",
+    };
+    let (w, h) = offer.size();
+    format!(
+        "resolution {}, {} ({w}x{h})",
+        name(choice),
+        name(offer.resolution.max(1))
+    )
+}
+
 /// Says what a panel of another shape gets of Android Auto's picture.
 fn log_android_picture(offer: &lehu_aa::proto::Offer) {
     let (mw, mh) = offer.margins();
@@ -288,6 +308,10 @@ impl Driver {
         // A panel of another shape than the picture's gets its middle.
         android.offer.panel = display.as_ref().map(|d| (d.width(), d.height()));
         android.offer.fit(decoders, settings.display.codec);
+        log::info!(
+            "android auto: {}",
+            resolution_words(settings.android_auto.resolution, &android.offer)
+        );
         log_android_picture(&android.offer);
         if let Some(cp) = &carplay {
             let (w, h) = android.offer.size();
@@ -332,6 +356,7 @@ impl Driver {
             carplay,
             android,
             android_codec: settings.display.codec,
+            android_resolution: settings.android_auto.resolution,
             started_at: clock::now_ms(),
             aa_hold: false,
             aa_closed_at: 0,
@@ -621,6 +646,12 @@ impl Driver {
             session.link(),
             self.phase
         );
+        if session.kind() == Kind::AndroidAuto {
+            log::info!(
+                "android auto: {}",
+                resolution_words(self.android_resolution, &self.android.offer)
+            );
+        }
         self.active = Some(session);
         self.set_status();
     }
@@ -1241,6 +1272,7 @@ impl Driver {
     /// Android Auto's resolution (`android-auto.resolution`), live, lowered
     /// to what the decoder takes; applied as the frame rate is.
     pub fn set_android_resolution(&mut self, resolution: u32) {
+        self.android_resolution = resolution;
         let mut offer = self.android.offer;
         offer.resolution = resolution;
         offer.fit(lehu_video::caps(), self.android_codec);
@@ -1248,8 +1280,10 @@ impl Driver {
             return;
         }
         self.android.offer = offer;
-        let (w, h) = offer.size();
-        log::info!("android auto: {w}x{h} from now on");
+        log::info!(
+            "android auto: {} from now on",
+            resolution_words(resolution, &offer)
+        );
         log_android_picture(&offer);
         self.android_offer_changed("the resolution changed");
     }
@@ -2523,6 +2557,27 @@ mod tests {
         let restarted = usize::from(want != old);
         assert_eq!(stops.load(Ordering::SeqCst), restarted);
         assert_eq!(d.active(), want == old);
+    }
+
+    #[test]
+    fn auto_takes_the_panels_resolution_and_the_log_names_both() {
+        let mut d = test_driver();
+        // As shipped, without a display: auto, 480p.
+        assert_eq!((d.android_resolution, d.android.offer.resolution), (0, 1));
+        assert_eq!(
+            resolution_words(d.android_resolution, &d.android.offer),
+            "resolution auto, 480p (800x480)"
+        );
+        // On a panel: what this system's decoder leaves of its tier.
+        d.android.offer.panel = Some((1600, 600));
+        let mut want = d.android.offer;
+        want.resolution = 0;
+        want.fit(lehu_video::caps(), d.android_codec);
+        d.set_android_resolution(2);
+        d.set_android_resolution(0);
+        assert_eq!(d.android_resolution, 0);
+        assert_eq!(d.android.offer, want);
+        assert!(want.resolution >= 1);
     }
 
     #[test]
