@@ -9,13 +9,19 @@
 //! - Android Auto's TLS 1.2 records, through libssl as the session drives
 //!   it (`lehu_aa::tls`), decrypted and encrypted, for each cipher a phone
 //!   may pick: MB/s on one core, for records of 1400 bytes (audio, touch,
-//!   a small video frame) and of 16384 (video).
+//!   a small video frame) and of 16384 (video). The AES-CBC suites are
+//!   measured twice: by libcrypto's own AES, then with their AES sent to
+//!   the kernel through OpenSSL's afalg engine, as a session has it where
+//!   the kernel has a crypto engine's driver; the line names the kernel
+//!   driver that answered. That last line against the ChaCha20 one says
+//!   whether the engine is worth having on the board.
 //! - CarPlay's stream cipher, which the protocol fixes: ChaCha20-Poly1305
 //!   as `lehu_cp::crypto` computes it.
-//! - The kernel's AES behind AF_ALG, where a socket opens: `cbc(aes)` and
-//!   `gcm(aes)`, one `sendmsg` and one `read` a record. With an engine's
-//!   driver loaded this is the engine; without, the kernel's software, and
-//!   the figure then shows what the system calls alone cost.
+//! - The kernel's AES behind AF_ALG by itself, where a socket opens:
+//!   `ecb(aes)`, `cbc(aes)` and `gcm(aes)`, one `sendmsg` and one `read` a
+//!   record, with the driver behind each. With an engine's driver loaded
+//!   this is the engine; without, the kernel's software, and the figure
+//!   then shows what the system calls alone cost.
 //! - AAC-LC decoding by ffmpeg's fixed-point decoder and by its float one,
 //!   where the library has both: how many times faster than the music
 //!   plays. `--aac` takes an ADTS file (`ffmpeg -i music.mp3 -c:a aac
@@ -35,12 +41,18 @@ use lehu_core::kcrypto::{self, Alg};
 /// The record sizes: a packet's worth, and a whole TLS record.
 const SIZES: [usize; 2] = [1400, 16384];
 
-/// The TLS suites a phone may take of those offered.
-const SUITES: [&str; 3] = [
+/// The TLS suites a phone may take of those offered, computed by
+/// libcrypto.
+const SUITES: [&str; 5] = [
     "ECDHE-RSA-CHACHA20-POLY1305",
     "ECDHE-RSA-AES128-GCM-SHA256",
     "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES128-SHA",
+    "ECDHE-RSA-AES128-SHA256",
 ];
+
+/// Those whose AES the kernel can carry.
+const ENGINE_SUITES: [&str; 2] = ["ECDHE-RSA-AES128-SHA", "ECDHE-RSA-AES128-SHA256"];
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let at = args.iter().position(|a| a == name)?;
@@ -159,7 +171,12 @@ fn af_alg(
     // TLS's 13 bytes of header are the AEAD's associated data.
     let aad = if aead { 13 } else { 0 };
     let iv = [3u8; 16];
-    let iv = if aead { &iv[..12] } else { &iv[..] };
+    // GCM's nonce, CBC's block; ECB has none.
+    let iv = match name {
+        "ecb(aes)" => &iv[..0],
+        _ if aead => &iv[..12],
+        _ => &iv[..],
+    };
     let input = vec![0x5a_u8; aad + size / 16 * 16];
     let mut out = vec![0u8; input.len() + 16];
     let batch = (2_000_000 / size).max(1);
@@ -224,6 +241,21 @@ fn aac(
     Ok((d.name(), played / start.elapsed().as_secs_f64()))
 }
 
+/// One line of the TLS table.
+fn tls_line(suite: &str, budget: Duration) {
+    let mut line = format!("  {suite:<30}");
+    for size in SIZES {
+        match tls(suite, size, budget) {
+            Ok((dec, enc)) => line += &format!(" {dec:>10.1} {enc:>10.1}"),
+            Err(e) => {
+                line += &format!("  {e}");
+                break;
+            }
+        }
+    }
+    println!("{line}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let seconds: f64 = arg(&args, "--seconds")
@@ -231,8 +263,8 @@ fn main() {
         .unwrap_or(1.0);
     let budget = Duration::from_secs_f64(seconds.clamp(0.05, 60.0));
     let features = Features::detect();
-    let paths = Paths::choose(features, Build::this());
     let kernel = kcrypto::probe();
+    let paths = Paths::choose(features, Build::this(), kernel.engine_cbc());
     println!("cpu ({}): {features}", std::env::consts::ARCH);
     println!("paths this build takes: {paths}");
     println!("kernel crypto: {kernel}");
@@ -248,17 +280,22 @@ fn main() {
         "cipher", "1400 B", "1400 B", "16384 B", "16384 B"
     );
     for suite in SUITES {
-        let mut line = format!("  {suite:<30}");
-        for size in SIZES {
-            match tls(suite, size, budget) {
-                Ok((dec, enc)) => line += &format!(" {dec:>10.1} {enc:>10.1}"),
-                Err(e) => {
-                    line += &format!("  {e}");
-                    break;
-                }
+        tls_line(suite, budget);
+    }
+    // From here on every AES-CBC of the process is the kernel's.
+    match lehu_aa::afalg::enable() {
+        Ok(driver) => {
+            let whose = if kernel.engine_cbc() {
+                "an engine's"
+            } else {
+                "the kernel's software, no engine"
+            };
+            println!("  with their AES by the kernel's {driver} ({whose}):");
+            for suite in ENGINE_SUITES {
+                tls_line(suite, budget);
             }
         }
-        println!("{line}");
+        Err(why) => println!("  the kernel's AES is not measured: {why}"),
     }
 
     println!();
@@ -278,8 +315,14 @@ fn main() {
         } else {
             println!("  an engine's drivers: {}", kernel.engines.join(", "));
         }
-        for (kind, name) in [("skcipher", "cbc(aes)"), ("aead", "gcm(aes)")] {
-            let mut line = format!("  {name:<30}");
+        let text = std::fs::read_to_string("/proc/crypto").unwrap_or_default();
+        for (kind, name) in [
+            ("skcipher", "ecb(aes)"),
+            ("skcipher", "cbc(aes)"),
+            ("aead", "gcm(aes)"),
+        ] {
+            let driver = kcrypto::driver_of(&text, name).unwrap_or_default();
+            let mut line = format!("  {:<30}", format!("{name} {driver}"));
             for size in SIZES {
                 match af_alg(kind, name, &[9; 16], size, budget) {
                     Ok(r) => line += &format!(" {r:>10.1} {:>10}", ""),
