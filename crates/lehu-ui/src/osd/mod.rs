@@ -28,7 +28,7 @@ use std::rc::Rc;
 use lehu_core::rotate::Rotate;
 use lehu_core::settings::NightMode;
 use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, PhysicalRegion, RenderingRotation, Rgb565Pixel,
+    MinimalSoftwareWindow, PhysicalRegion, RenderingRotation, RepaintBufferType, Rgb565Pixel,
 };
 use slint::platform::{Key, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{
@@ -161,6 +161,8 @@ const CAMERA_PANEL_MS: u64 = 5000;
 /// The plane is held for the camera's first frame at most this long (the
 /// loop releases it sooner, when the picture is up).
 const HOLD_MAX_MS: u64 = 2000;
+/// With no memory for the frame, it is asked for again this often.
+const FRAME_RETRY_MS: u64 = 250;
 /// Keyboard focus is only re-seeded for someone actually using a keyboard.
 const KEY_RECENT_MS: u64 = 10_000;
 /// A row picked in place stops this long after the last input.
@@ -241,8 +243,15 @@ pub struct Osd<H: Host> {
     ui: AppWindow,
     win: Rc<MinimalSoftwareWindow>,
     /// The complete current frame, as the panel scans it; the renderer
-    /// repaints only what changed.
+    /// repaints only what changed. Empty while nothing of the screens
+    /// shows (`rest`): the largest thing the screens hold, given back to
+    /// the system for as long as the phone's picture covers the panel.
     buffer: Vec<Rgb565Pixel>,
+    /// The frame was just made again and holds nothing: the next render
+    /// draws all of it.
+    fresh: bool,
+    /// There was no memory for the frame: when to try again.
+    frame_retry: Option<u64>,
     /// The frame's row length and its rows: the screens' width and height,
     /// the other way round where they are turned.
     stride: u32,
@@ -1220,6 +1229,8 @@ impl<H: Host> Osd<H> {
             ui,
             win,
             buffer: vec![Rgb565Pixel::default(); pixels],
+            fresh: false,
+            frame_retry: None,
             stride,
             lines,
             rotate,
@@ -1381,8 +1392,62 @@ impl<H: Host> Osd<H> {
         st.last_down = p.down;
     }
 
+    /// The frame goes back to the system: nothing of the screens shows.
+    /// What changes meanwhile stays to be drawn; `wake` brings it back.
+    fn rest(&mut self) {
+        if self.buffer.capacity() != 0 {
+            // Far above the allocator's mmap threshold: unmapped at once.
+            self.buffer = Vec::new();
+        }
+    }
+
+    /// The frame, made again after `rest`. False when there is no memory
+    /// for it now: nothing is drawn, and it is tried again shortly.
+    fn wake(&mut self) -> bool {
+        if !self.buffer.is_empty() {
+            return true;
+        }
+        let now = self.st.now();
+        if self.frame_retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        let pixels = self.stride as usize * self.lines as usize;
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(pixels).is_err() {
+            if self.frame_retry.is_none() {
+                log::warn!(
+                    "screens: no memory for the {} KB frame; trying again",
+                    (pixels * 2) / 1024
+                );
+            }
+            self.frame_retry = Some(now + FRAME_RETRY_MS);
+            return false;
+        }
+        buffer.resize(pixels, Rgb565Pixel::default());
+        self.buffer = buffer;
+        self.frame_retry = None;
+        self.fresh = true;
+        WindowAdapter::request_redraw(&*self.win);
+        true
+    }
+
+    /// The frame's size in bytes as held now: 0 while it rests.
+    pub fn frame_bytes(&self) -> usize {
+        self.buffer.capacity() * std::mem::size_of::<Rgb565Pixel>()
+    }
+
     /// Render what changed into the frame and push the changed parts.
     fn render(&mut self, over_video: bool, surface: &mut dyn Surface) -> bool {
+        // Video has the panel and no window of the screens is up over it
+        // (the volume bar, the camera's column, the map's bar): the frame
+        // is not needed until one is, or the screens come back.
+        if over_video && self.over_video().is_none() {
+            self.rest();
+            return false;
+        }
+        if !self.wake() {
+            return false;
+        }
         let st = &mut self.st;
         let now = st.now();
         // Held for the camera, at most this long and only on its view.
@@ -1410,10 +1475,18 @@ impl<H: Host> Osd<H> {
             Rotate::Left => RenderingRotation::Rotate270,
         };
         let buffer = &mut self.buffer;
+        let fresh = std::mem::take(&mut self.fresh);
         let mut region = PhysicalRegion::default();
         let drawn = self.win.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(rotation);
+            // A frame just made holds nothing: all of it is drawn, once.
+            if fresh {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            }
             region = renderer.render(buffer, stride);
+            if fresh {
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
         });
         if !drawn {
             return false;
@@ -1554,6 +1627,8 @@ impl<H: Host> Osd<H> {
             (st.flash_until != 0 && st.flash_until != u64::MAX).then_some(st.flash_until),
             // The clock's next minute, while it shows the time.
             matches!(st.p_clock, Some(Some(_))).then_some(st.clock_due),
+            // The frame there was no memory for.
+            self.frame_retry,
         ]
         .into_iter()
         .flatten()

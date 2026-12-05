@@ -722,6 +722,103 @@ fn the_first_tick_pushes_the_whole_frame_and_an_unchanged_tick_nothing() {
 }
 
 #[test]
+fn the_frame_rests_while_video_covers_the_panel_and_comes_back_whole() {
+    let mut osd = osd(TestHost::new());
+    let frame = (W * H * 2) as usize;
+    assert_eq!(osd.frame_bytes(), frame);
+    // The phone's picture has the panel and nothing of ours is over it.
+    let mut sink = Sink::default();
+    assert!(!osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    // What changes meanwhile is not drawn, and nothing is pushed.
+    osd.host_mut().status = "phone".into();
+    advance(&mut osd, 60_000);
+    assert!(!osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    assert!(sink.0.is_empty());
+    // The volume bar over the picture: the frame is back for it, drawn
+    // whole, so the bar's window shows all of the bar.
+    osd.host_mut().volume_gen += 1;
+    let bar = osd.over_video().expect("the bar");
+    assert!(osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), frame);
+    assert_eq!(sink.0, vec![(0, H)]);
+    let at = |osd: &Osd<TestHost>, x: u32, y: u32| osd.buffer[(y * W + x) as usize];
+    let inside = at(&osd, bar.x + bar.width / 2, bar.y + 4);
+    assert_ne!(inside, Rgb565Pixel::default(), "the bar is drawn");
+    // While it is up the frame stays, and only what changes is drawn.
+    sink.0.clear();
+    osd.host_mut().volume_level = 70;
+    osd.host_mut().volume_gen += 1;
+    osd.tick(true, &mut sink);
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), frame);
+    sink.0.clear();
+    osd.host_mut().volume_level = 80;
+    osd.host_mut().volume_gen += 1;
+    assert!(osd.tick(true, &mut sink));
+    assert!(!sink.0.is_empty());
+    assert!(
+        sink.0
+            .iter()
+            .all(|&(y0, y1)| y0 >= bar.y && y1 <= bar.y + bar.height),
+        "{:?}",
+        sink.0
+    );
+    // The bar gone: it rests again.
+    advance(&mut osd, VOLUME_BAR_MS + 1);
+    assert_eq!(osd.over_video(), None);
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), 0);
+    // The screens back: the whole frame, drawn anew, as it would have been
+    // had it never gone.
+    osd.invalidate();
+    sink.0.clear();
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), frame);
+    assert_eq!(sink.0, vec![(0, H)]);
+    let back = osd.buffer.clone();
+    let mut kept = self::osd(TestHost::new());
+    kept.host_mut().status = "phone".into();
+    kept.host_mut().volume_level = 80;
+    kept.host_mut().volume_gen += 3;
+    tick(&mut kept);
+    advance(&mut kept, 60_000 + VOLUME_BAR_MS + 1);
+    tick(&mut kept);
+    tick(&mut kept);
+    assert!(
+        back == kept.buffer,
+        "the frame differs from one never let go"
+    );
+    // And from there on only what changes.
+    sink.0.clear();
+    assert!(!osd.tick(false, &mut sink));
+}
+
+#[test]
+fn a_frame_there_is_no_memory_for_is_tried_again() {
+    let mut osd = osd(TestHost::new());
+    let mut sink = Sink::default();
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), 0);
+    // As after a failed attempt: nothing drawn, no panic, asked again.
+    let now = osd.st.now();
+    osd.frame_retry = Some(now + FRAME_RETRY_MS);
+    osd.invalidate();
+    assert!(!osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    assert!(
+        osd.next_due()
+            .is_some_and(|d| d.as_millis() <= u128::from(FRAME_RETRY_MS))
+    );
+    advance(&mut osd, FRAME_RETRY_MS);
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), (W * H * 2) as usize);
+    assert_eq!(sink.0, vec![(0, H)]);
+    assert_eq!(osd.frame_retry, None);
+}
+
+#[test]
 fn invalidate_pushes_everything_but_waits_over_video() {
     let mut osd = osd(TestHost::new());
     osd.invalidate();
