@@ -154,7 +154,8 @@ LEHU needs no arguments. It starts as its user, with the real-time limit
 raised, and stops on SIGTERM (it says goodbye to the phone and saves its
 state within a few seconds). Any of these starts it:
 - an init script, such as
-  [S99lehu](../packaging/buildroot/package/lehu/files/S99lehu);
+  [S99lehu](../packaging/buildroot/package/lehu/files/S99lehu), which also
+  starts it again when it dies (five deaths within a minute end that);
 - a systemd unit, such as [lehu.service](../packaging/common/lehu.service);
 - the login shell of a user logged in automatically on the console, such
   as `exec lehu` in `~/.profile` (the Raspberry Pi package's way; see
