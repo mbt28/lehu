@@ -130,12 +130,14 @@ Android Auto's pictures come in three sizes near 16:9;
 `android-auto.resolution` names one, or 0 (as shipped) takes the smallest
 whose shown part covers the panel; neither goes above
 `android-auto.max-resolution`, which an image sets for a board whose
-video memory cannot carry the larger sizes. On a panel whose
-shape is more than a tenth off the picture's (1600x600, say), the phone is
-sent margins: it draws into the middle of the picture, as wide or as tall
-as the panel's shape, and only that part goes on the plane (1920x720 of
-1080p, 1280x480 of 720p, 800x300 of 480p on that panel). Other panels get
-the whole picture stretched, as before. Touches are sent in that part's
+video memory cannot carry the larger sizes. The phone is sent margins: it
+draws into the middle of the picture and only that part goes on the
+plane. A size that covers the panel both ways gets what it has over the
+panel, so the phone draws the panel's own pixels and nothing is scaled
+(1600x600 of 1080p on a 1600x600 panel). A smaller one, on a panel whose
+shape is more than a tenth off the picture's, gets the panel's shape
+(1280x480 of 720p, 800x300 of 480p on that panel) and is scaled up; other
+panels get the whole picture stretched. Touches are sent in that part's
 own pixels, and the touchscreen is announced that size.
 
 ## Screens

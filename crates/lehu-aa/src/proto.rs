@@ -671,9 +671,12 @@ pub struct Offer {
     pub panel: Option<(u32, u32)>,
 }
 
-/// The margins (width, height) that give a tier's picture the panel's
-/// shape: the phone draws into the tier's size less the margins, centred.
-/// A panel wider than the tier loses height, a taller one width. None for
+/// The margins (width, height) sent for a tier on a panel: the phone
+/// draws into the tier's size less the margins, centred. A tier that
+/// covers the panel both ways gets what it has over the panel on each
+/// side, so the phone draws the panel's own pixels and nothing is scaled.
+/// Otherwise the margins give the picture the panel's shape:
+/// a panel wider than the tier loses height, a taller one width. None for
 /// a panel within a tenth of the tier's shape (16:9 on 800x480 is 7 % off
 /// and is stretched, as it always was). Multiples of four, so the content
 /// starts on an even row and column of the picture.
@@ -690,7 +693,12 @@ fn margins_for(tier: u32, panel: Option<(u32, u32)>) -> (u32, u32) {
         let m = (side.saturating_sub(content) + 2) / 4 * 4;
         m.min(side * 3 / 4 / 4 * 4) as u32
     };
-    if panel_shape * 10 > tier_shape * 11 {
+    if tw >= pw && th >= ph {
+        // Rounded down, so the content is never smaller than the panel.
+        let over =
+            |side: u64, panel: u64| ((side - panel) / 4 * 4).min(side * 3 / 4 / 4 * 4) as u32;
+        (over(tw, pw), over(th, ph))
+    } else if panel_shape * 10 > tier_shape * 11 {
         (0, margin(th, (tw * ph + pw / 2) / pw))
     } else if tier_shape * 10 > panel_shape * 11 {
         (margin(tw, (th * pw + ph / 2) / ph), 0)
@@ -700,8 +708,8 @@ fn margins_for(tier: u32, panel: Option<(u32, u32)>) -> (u32, u32) {
 }
 
 /// What the resolution setting's auto means on a panel: the smallest tier
-/// whose content area (the tier less the panel's margins) covers the panel
-/// both ways, the largest when none does. 480p without a panel.
+/// that covers the panel both ways (its content area is then the panel's
+/// own size), the largest when none does. 480p without a panel.
 pub fn auto_tier(panel: Option<(u32, u32)>) -> u32 {
     let Some((pw, ph)) = panel else {
         return 1;
@@ -1057,7 +1065,8 @@ mod tests {
         for (tier, margins, content) in [
             (1, (0, 180), (0, 90, 800, 300)),
             (2, (0, 240), (0, 120, 1280, 480)),
-            (3, (0, 360), (0, 180, 1920, 720)),
+            // It covers the panel: the panel's own pixels.
+            (3, (320, 480), (160, 240, 1600, 600)),
         ] {
             let o = on_panel(tier, (1600, 600));
             assert_eq!(
@@ -1078,7 +1087,7 @@ mod tests {
             for c in &video(&sdr).video_configs {
                 assert_eq!(
                     (c.width_margin, c.height_margin),
-                    (Some(0), Some(margins.1))
+                    (Some(margins.0), Some(margins.1))
                 );
                 assert_eq!(c.pixel_aspect_ratio_e4, Some(10000));
             }
@@ -1094,6 +1103,16 @@ mod tests {
         // Never more than three quarters, whatever the panel.
         assert_eq!(on_panel(1, (4000, 100)).margins(), (0, 360));
         assert_eq!(on_panel(1, (0, 0)).margins(), (0, 0));
+        // A covering tier leaves the panel's own size, whatever the shape.
+        let o = on_panel(2, (1024, 600));
+        assert_eq!(
+            (o.margins(), o.content()),
+            ((256, 120), (128, 60, 1024, 600))
+        );
+        let o = on_panel(3, (1280, 720));
+        assert_eq!(o.content(), (320, 180, 1280, 720));
+        assert_eq!(on_panel(2, (1280, 720)).margins(), (0, 0));
+        assert_eq!(on_panel(1, (480, 272)).content(), (160, 104, 480, 272));
     }
 
     #[test]
@@ -1102,7 +1121,7 @@ mod tests {
             ((800, 480), 1),
             ((1024, 600), 2),
             ((1280, 720), 2),
-            // 720p shows 1280x480 there, 1080p 1920x720.
+            // 720p shows 1280x480 there, 1080p the panel's 1600x600.
             ((1600, 600), 3),
             ((1920, 1080), 3),
             // Nothing covers it: the largest.
@@ -1115,9 +1134,9 @@ mod tests {
         // Chosen by `fit`, and lowered by it as any choice is.
         let f1c = decoders(&[(lehu_video::Format::H264, Some((1920, 1088)))]);
         let mut o = on_panel(0, (1600, 600));
-        assert_eq!((o.size(), o.margins()), ((1920, 1080), (0, 360)));
+        assert_eq!((o.size(), o.margins()), ((1920, 1080), (320, 480)));
         o.fit(&f1c, VideoCodec::Auto);
-        assert_eq!((o.resolution, o.content()), (3, (0, 180, 1920, 720)));
+        assert_eq!((o.resolution, o.content()), (3, (160, 240, 1600, 600)));
         let small = decoders(&[(lehu_video::Format::H264, Some((1280, 720)))]);
         let mut o = on_panel(0, (1600, 600));
         o.fit(&small, VideoCodec::Auto);
@@ -1177,6 +1196,13 @@ mod tests {
             let n = encode_into(&service_discovery_response(&plain), &mut want).expect("fits");
             for panel in [(800, 480), (1024, 600), (1280, 720), (1920, 1080)] {
                 let o = on_panel(tier, panel);
+                // A larger tier than the panel shows the panel's own size.
+                let (tw, th) = o.size();
+                if tw >= panel.0 && th >= panel.1 && (tw, th) != panel {
+                    assert_eq!(o.content().2, panel.0, "{panel:?} tier {tier}");
+                    assert_eq!(o.content().3, panel.1, "{panel:?} tier {tier}");
+                    continue;
+                }
                 assert_eq!(o.margins(), (0, 0), "{panel:?} tier {tier}");
                 let (w, h) = o.size();
                 assert_eq!(o.content(), (0, 0, w, h));

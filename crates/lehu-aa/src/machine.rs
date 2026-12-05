@@ -2250,8 +2250,8 @@ pub(crate) mod tests {
 
     #[test]
     fn touch_on_a_wide_panel_goes_to_the_content_area() {
-        // 1080p on a 1600x600 panel: 1920x720 shown, and touched in its
-        // own pixels.
+        // 1080p on a 1600x600 panel: the panel's 1600x600 shown, and
+        // touched in its own pixels.
         let mut offer = Config::from_settings(&Settings::default()).offer;
         offer.resolution = 3;
         offer.panel = Some((1600, 600));
@@ -2270,14 +2270,18 @@ pub(crate) mod tests {
                 .unwrap();
             (t.pointer_data[0].x, t.pointer_data[0].y)
         };
-        assert_eq!(at(&offer, &contacts), (480, 360));
+        assert_eq!(at(&offer, &contacts), (400, 300));
         // The panel's corners.
         contacts[0].x = 0;
         contacts[0].y = 0;
         assert_eq!(at(&offer, &contacts), (0, 0));
         contacts[0].x = TOUCH_SCALE;
         contacts[0].y = TOUCH_SCALE;
-        assert_eq!(at(&offer, &contacts), (1920, 720));
+        assert_eq!(at(&offer, &contacts), (1600, 600));
+        // 720p does not cover it: 1280x480 of the picture.
+        offer.resolution = 2;
+        assert_eq!(at(&offer, &contacts), (1280, 480));
+        offer.resolution = 3;
         // A panel of the picture's shape: as it always was.
         offer.panel = Some((1920, 1080));
         assert_eq!(at(&offer, &contacts), (1920, 1080));
