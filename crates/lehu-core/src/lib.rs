@@ -5,6 +5,7 @@
 pub mod clock;
 pub mod cpu;
 pub mod devices;
+pub mod kcrypto;
 pub mod log;
 pub mod poll;
 pub mod queue;

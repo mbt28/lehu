@@ -19,7 +19,7 @@ mod voice;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lehu_core::cpu::Features;
+use lehu_core::cpu::{self, Features};
 use lehu_core::settings::{self, Paths};
 
 const USAGE: &str = "\
@@ -78,7 +78,13 @@ fn main() -> ExitCode {
 
     match command.as_deref() {
         Some("--cpu") => {
-            println!("{}", Features::detect());
+            let features = Features::detect();
+            println!("{features}");
+            println!(
+                "paths: {}",
+                cpu::Paths::choose(features, cpu::Build::this())
+            );
+            println!("kernel crypto: {}", lehu_core::kcrypto::probe());
             ExitCode::SUCCESS
         }
         Some("--decoders") => decoders(&paths),
@@ -116,11 +122,14 @@ fn main() -> ExitCode {
         },
         Some(other) => usage(&format!("unknown option {other}")),
         None => {
+            // What the CPU has and which paths this build takes for it,
+            // chosen here once and handed down.
             let features = Features::detect();
+            let chosen = cpu::Paths::choose(features, cpu::Build::this());
             match settings::load(&paths) {
                 Ok(loaded) => {
                     let system = loaded.settings.system.clone();
-                    match run::run(loaded, features) {
+                    match run::run(loaded, features, chosen) {
                         run::Exit::Done(code) => code,
                         run::Exit::Power(action) => power_down(action, &system),
                     }

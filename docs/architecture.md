@@ -19,9 +19,9 @@ boards too.
   `cargo test`.
 - **Features at run time, not compile time.** One binary per
   architecture; `lehu_core::cpu` reads the CPU's capabilities once and
-  faster paths are chosen from them. The decoders the system has are
-  probed at start (`lehu --decoders`), and the phones are offered only
-  what decodes in hardware.
+  faster paths are chosen from them (below). The decoders the system has
+  are probed at start (`lehu --decoders`), and the phones are offered
+  only what decodes in hardware.
 - **Unprivileged.** LEHU runs as its own user. What the image must grant
   is listed in [image-requirements.md](image-requirements.md).
 - **Settings in three layers.** Compiled-in defaults, the image's
@@ -55,11 +55,48 @@ boards too.
 
 | Through C (on the image already) | Pure Rust |
 |---|---|
-| ffmpeg: hardware decode via v4l2-request, fixed-point AAC | DRM and V4L2 ioctls |
-| libopus (fixed point) | USB (`nusb`, usbfs) |
-| ALSA | CarPlay crypto (ChaCha20-Poly1305, X25519, Ed25519, SRP, HKDF, P-256) |
-| OpenSSL, for TLS | plist, protobuf, TOML, the Slint UI |
+| ffmpeg: hardware decode via v4l2-request, AAC (fixed point or float) | DRM and V4L2 ioctls |
+| libopus (fixed point or float, as the image built it) | USB (`nusb`, usbfs) |
+| ALSA | CarPlay crypto (ChaCha20-Poly1305, X25519, Ed25519, SRP, HKDF) |
+| OpenSSL, for TLS and CarPlay Ultra's P-256 and AES | plist, protobuf, TOML, the Slint UI |
 | libdbus, loaded at run time, for BlueZ | JPEG and PNG |
+
+## The float unit and hardware crypto
+
+`main` reads what the CPU has (`Features`), chooses once which path each
+subsystem takes (`lehu_core::cpu::Paths`) and hands that down; the log's
+first lines say what was chosen and why, and so does `lehu --cpu`. The
+faster path is the default wherever the CPU has what it needs. The plain
+paths are always in the binary: they are what a CPU without them runs,
+and two cargo features make a build take them whatever the CPU says,
+`no-fpu` and `no-hw-crypto` (`cargo build -p lehu --features no-fpu`).
+
+| | With | Without, or built without |
+|---|---|---|
+| a float unit | AAC by ffmpeg's float decoder (`aac`) | AAC by its fixed-point decoder (`aac_fixed`) |
+| AES and carry-less multiply instructions | Android Auto is offered AES-GCM first, ChaCha20 after it | Android Auto is offered ChaCha20-Poly1305 alone |
+
+- The mixer, the resampler, the volume and the microphone are integers
+  on every board: they cost a few per cent of the smallest core, and one
+  path for all is one path to test. Opus is fixed point or float as the
+  image built libopus; LEHU says which at start, and warns of a float
+  one on a CPU without a float unit.
+- Android Auto's cipher is the phone's pick of what is offered, so
+  `android-auto.cipher` ("auto", "chacha20", "aes") decides only the
+  offer. OpenSSL finds the CPU's instructions by itself.
+- CarPlay's streams are ChaCha20-Poly1305 by its protocol: no AES
+  hardware of any kind can carry them.
+- A crypto engine of the SoC (the kernel's `sun8i-ce` and the like,
+  reached through AF_ALG sockets) is looked for at start and named in
+  the log, and nothing more: such engines carry AES in ECB and CBC, not
+  the GCM or ChaCha20 a phone's stream is in, and a cipher behind a
+  socket costs two system calls a record.
+
+The `hwbench` example of the `lehu` package measures all of it on the
+board it runs on: each TLS cipher through OpenSSL, CarPlay's cipher, the
+kernel's AES through AF_ALG, and both AAC decoders
+(`cargo build --release -p lehu --example hwbench`, then
+`hwbench [--aac FILE.aac]`).
 
 ## Sessions
 

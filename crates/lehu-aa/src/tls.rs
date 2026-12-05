@@ -9,18 +9,23 @@
 //! straight into the caller's reassembly buffer. The phone does not verify
 //! our certificate against a public CA and we do not verify its.
 //!
-//! The cipher is the costly part on this CPU, which has no AES
-//! instructions: FastCarPlay measured AES-128-GCM at 39 % of the core
-//! against 10 % for ChaCha20-Poly1305, which libssl carries ARMv4 assembly
-//! for. The phone prefers AES-GCM by server preference and takes ChaCha20
-//! only when we offer nothing else, hence `force_chacha20`: off by default,
-//! since a phone that insists on AES-GCM would then fail to connect.
+//! The cipher is the costly part on a CPU without AES instructions:
+//! FastCarPlay measured AES-128-GCM at 39 % of the F1C200s's core against
+//! 10 % for ChaCha20-Poly1305, which libssl carries ARMv4 assembly for.
+//! With the instructions it is the other way round, AES-GCM the cheaper
+//! one. The phone prefers AES-GCM by server preference and takes ChaCha20
+//! only when we offer nothing else, hence [`Suites`]: ChaCha20 alone where
+//! the CPU has no AES and carry-less multiply, AES-GCM first where it has
+//! (`android-auto.cipher` says otherwise). libssl finds the instructions
+//! by itself; all that is chosen here is what the phone may pick from.
 
 use std::io::{self, Read, Write};
 
 use openssl::pkey::PKey;
 use openssl::ssl::{ErrorCode, Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
 use openssl::x509::X509;
+
+use lehu_core::settings::Cipher;
 
 use crate::cert;
 
@@ -29,6 +34,41 @@ const RECORD: usize = 16 * 1024;
 
 /// The cipher list that leaves the phone only ChaCha20-Poly1305.
 pub const CHACHA20_ONLY: &str = "ECDHE-RSA-CHACHA20-POLY1305";
+
+/// AES-GCM first, ChaCha20 after it, then the rest of libssl's own list
+/// (the same suites as its default, in this order), so that no phone the
+/// default list served is turned away.
+pub const AES_FIRST: &str = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:\
+ECDHE-RSA-CHACHA20-POLY1305:ALL:!COMPLEMENTOFDEFAULT:!eNULL";
+
+/// What the phone is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suites {
+    /// ChaCha20-Poly1305 alone: the software cipher.
+    Chacha20,
+    /// AES-GCM first: the one the CPU's instructions carry.
+    AesFirst,
+}
+
+impl Suites {
+    /// By the setting, and for `auto` by whether AES-GCM runs on the
+    /// CPU's instructions (`lehu_core::cpu::Paths::aes`).
+    pub fn choose(setting: Cipher, hw_aes: bool) -> Self {
+        match setting {
+            Cipher::Chacha20 => Suites::Chacha20,
+            Cipher::Aes => Suites::AesFirst,
+            Cipher::Auto if hw_aes => Suites::AesFirst,
+            Cipher::Auto => Suites::Chacha20,
+        }
+    }
+
+    pub fn list(self) -> &'static str {
+        match self {
+            Suites::Chacha20 => CHACHA20_ONLY,
+            Suites::AesFirst => AES_FIRST,
+        }
+    }
+}
 
 /// Ciphertext both ways, in memory. OpenSSL reads the phone's bytes from
 /// `incoming` and writes its own into `outgoing`; a read with nothing
@@ -106,14 +146,12 @@ pub struct Tls {
 }
 
 /// A TLS 1.2 client context carrying the head unit certificate.
-pub fn client_context(force_chacha20: bool) -> Result<SslContext, Error> {
+pub fn client_context(suites: Suites) -> Result<SslContext, Error> {
     let mut b = SslContext::builder(SslMethod::tls_client())?;
     b.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     b.set_max_proto_version(Some(SslVersion::TLS1_2))?;
     b.set_verify(SslVerifyMode::NONE);
-    if force_chacha20 {
-        b.set_cipher_list(CHACHA20_ONLY)?;
-    }
+    b.set_cipher_list(suites.list())?;
     let cert = X509::from_pem(cert::HU_CERT_PEM.as_bytes())?;
     let key = PKey::private_key_from_pem(cert::HU_KEY_PEM.as_bytes())?;
     b.set_certificate(&cert)?;
@@ -122,8 +160,8 @@ pub fn client_context(force_chacha20: bool) -> Result<SslContext, Error> {
 }
 
 impl Tls {
-    pub fn new(force_chacha20: bool) -> Result<Self, Error> {
-        let ctx = client_context(force_chacha20)?;
+    pub fn new(suites: Suites) -> Result<Self, Error> {
+        let ctx = client_context(suites)?;
         Self::from_ssl(Ssl::new(&ctx)?)
     }
 
@@ -222,10 +260,10 @@ impl Tls {
     }
 }
 
-/// The phone's end for the tests: a server with the same certificate,
-/// so the two can shake hands in process.
-#[cfg(test)]
-pub(crate) fn test_phone(cipher: Option<&str>) -> Tls {
+/// The phone's end for the tests and the benchmark: a server with the same
+/// certificate, so the two can shake hands in process. It takes the first
+/// of the client's suites it has, where a phone takes its own favourite.
+pub fn test_phone(cipher: Option<&str>) -> Tls {
     let mut b = SslContext::builder(SslMethod::tls_server()).unwrap();
     b.set_min_proto_version(Some(SslVersion::TLS1_2)).unwrap();
     b.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
@@ -267,7 +305,7 @@ mod tests {
 
     #[test]
     fn the_handshake_completes_in_memory_and_records_cross() {
-        let mut client = Tls::new(false).unwrap();
+        let mut client = Tls::new(Suites::AesFirst).unwrap();
         let mut server = phone(None);
         shake(&mut client, &mut server);
         assert!(client.ready());
@@ -292,7 +330,7 @@ mod tests {
 
     #[test]
     fn forcing_chacha20_leaves_the_phone_no_other_choice() {
-        let mut client = Tls::new(true).unwrap();
+        let mut client = Tls::new(Suites::Chacha20).unwrap();
         // A server that prefers AES-GCM still ends up on ChaCha20.
         let mut server = phone(Some(
             "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305",
@@ -300,7 +338,7 @@ mod tests {
         shake(&mut client, &mut server);
         assert_eq!(client.cipher_name(), "ECDHE-RSA-CHACHA20-POLY1305");
         let mut aes_only = phone(Some("ECDHE-RSA-AES128-GCM-SHA256"));
-        let mut client = Tls::new(true).unwrap();
+        let mut client = Tls::new(Suites::Chacha20).unwrap();
         let mut hello = Vec::new();
         client.handshake(&[], &mut hello).unwrap();
         let mut reply = Vec::new();
@@ -308,8 +346,52 @@ mod tests {
     }
 
     #[test]
+    fn the_suites_follow_the_setting_and_the_cpu() {
+        // auto: by the CPU. The F1C200s, the T113 and the D1s have no
+        // AES instructions and stay on ChaCha20.
+        assert_eq!(Suites::choose(Cipher::Auto, false), Suites::Chacha20);
+        assert_eq!(Suites::choose(Cipher::Auto, true), Suites::AesFirst);
+        // Said outright: whatever the CPU has.
+        for hw in [false, true] {
+            assert_eq!(Suites::choose(Cipher::Chacha20, hw), Suites::Chacha20);
+            assert_eq!(Suites::choose(Cipher::Aes, hw), Suites::AesFirst);
+        }
+        // The plain paths and the settings as shipped: ChaCha20 alone.
+        let s = lehu_core::settings::Settings::default();
+        let plain = lehu_core::cpu::Paths::PLAIN;
+        assert_eq!(
+            Suites::choose(s.android_auto.cipher(), plain.aes),
+            Suites::Chacha20
+        );
+    }
+
+    #[test]
+    fn aes_first_offers_aes_gcm_before_chacha20_and_still_chacha20() {
+        // The test phone takes the client's first: AES-128-GCM.
+        let mut client = Tls::new(Suites::AesFirst).unwrap();
+        let mut server = phone(None);
+        shake(&mut client, &mut server);
+        assert_eq!(client.cipher_name(), "ECDHE-RSA-AES128-GCM-SHA256");
+        // A phone with ChaCha20 alone is still served,
+        let mut client = Tls::new(Suites::AesFirst).unwrap();
+        let mut server = phone(Some(CHACHA20_ONLY));
+        shake(&mut client, &mut server);
+        assert_eq!(client.cipher_name(), "ECDHE-RSA-CHACHA20-POLY1305");
+        // and so is one with a suite of libssl's list that is neither.
+        let mut client = Tls::new(Suites::AesFirst).unwrap();
+        let mut server = phone(Some("ECDHE-RSA-AES256-SHA384"));
+        shake(&mut client, &mut server);
+        assert_eq!(client.cipher_name(), "ECDHE-RSA-AES256-SHA384");
+        let mut cipher = Vec::new();
+        client.encrypt(&[5u8; 1400], &mut cipher).unwrap();
+        let mut plain = Vec::new();
+        server.decrypt(&cipher, &mut plain).unwrap();
+        assert_eq!(plain, [5u8; 1400]);
+    }
+
+    #[test]
     fn garbage_is_rejected_not_read() {
-        let mut client = Tls::new(false).unwrap();
+        let mut client = Tls::new(Suites::AesFirst).unwrap();
         let mut server = phone(None);
         shake(&mut client, &mut server);
         let mut out = Vec::new();
@@ -319,6 +401,6 @@ mod tests {
                 .is_err()
         );
         assert!(out.is_empty());
-        assert_eq!(Tls::new(false).unwrap().cipher_name(), "none");
+        assert_eq!(Tls::new(Suites::AesFirst).unwrap().cipher_name(), "none");
     }
 }

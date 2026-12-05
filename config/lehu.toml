@@ -96,10 +96,20 @@ accessory-timeout-ms = 5000
 # takes tens of milliseconds, and a small window throttles the picture to a
 # crawl. 16 keeps the phone sending; the cable would do with 4.
 max-unacked = 16
-# Offer only ChaCha20-Poly1305 for the TLS session: far cheaper than AES-GCM
-# on a CPU without AES instructions, which this one is. Off only for a phone
-# that insists on AES-GCM.
-force-chacha20 = true
+# The cipher offered for the TLS session; the phone takes its pick of what
+# is offered, and the log says which ("aa: tls up").
+#   "auto"      by the CPU: AES-GCM first, ChaCha20 still offered, where it
+#               has AES and carry-less multiply instructions (a Raspberry
+#               Pi 5); ChaCha20-Poly1305 alone where it has not (F1C200s,
+#               T113, D1s), since AES-GCM in software costs four times as
+#               much. A build with the cargo feature no-hw-crypto offers
+#               ChaCha20 alone everywhere.
+#   "chacha20"  ChaCha20-Poly1305 alone, whatever the CPU has.
+#   "aes"       AES-GCM first and everything else after it, whatever the CPU
+#               has: only for a phone that refuses ChaCha20.
+# The older key force-chacha20 is still read where a file has it, and heeded
+# while cipher is "auto": true is "chacha20", false is "aes".
+cipher = "auto"
 
 [wifi]
 interface = "wlan0"

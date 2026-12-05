@@ -104,7 +104,7 @@ impl Gal {
         name: Arc<OnceLock<String>>,
         identity: Arc<OnceLock<String>>,
     ) -> Result<Gal, Error> {
-        let tls = Tls::new(config.force_chacha20).map_err(Error::Tls)?;
+        let tls = Tls::new(config.suites).map_err(Error::Tls)?;
         let outbox = Arc::new(Queue::new(OUTBOX_DEPTH));
         let mut m = Machine::new(
             config,

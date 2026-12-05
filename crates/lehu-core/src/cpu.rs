@@ -1,15 +1,112 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mehmet Tekbas
-//! What the CPU can do, read once at start.
+//! What the CPU can do, read once at start, and the paths taken for it.
 //!
 //! The fixed-point audio path and the software crypto are always there and are
 //! what the F1C200s runs. A build for a target with a float unit, SIMD or the
 //! crypto extensions picks faster paths at run time where it finds them, never
 //! at compile time alone, so one binary per architecture serves every board of
-//! that architecture. Detect once in `main` and pass the result down; there is
-//! no global.
+//! that architecture. Detect once in `main`, choose once ([`Paths::choose`])
+//! and pass the result down; there is no global.
+//!
+//! The faster paths are the default. Two cargo features take them away from
+//! a build whatever the CPU says: `no-fpu` (the fixed-point audio decoders
+//! always) and `no-hw-crypto` (ChaCha20 always, as on a CPU without AES
+//! instructions).
 
 use std::fmt;
+
+/// What the build allows, from its cargo features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    /// False in a `no-fpu` build.
+    pub fpu: bool,
+    /// False in a `no-hw-crypto` build.
+    pub hw_crypto: bool,
+}
+
+impl Build {
+    /// This build.
+    pub const fn this() -> Self {
+        Self {
+            fpu: cfg!(not(feature = "no-fpu")),
+            hw_crypto: cfg!(not(feature = "no-hw-crypto")),
+        }
+    }
+}
+
+/// Why a path was taken, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The CPU has what the faster path needs.
+    Found,
+    /// The CPU does not.
+    NotFound,
+    /// The build was told to leave the faster path out.
+    BuiltWithout,
+}
+
+/// The path each subsystem takes: chosen once at start, passed down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paths {
+    /// Audio decoders that compute in floating point (ffmpeg's `aac`)
+    /// rather than the fixed-point ones (`aac_fixed`).
+    pub float: bool,
+    pub float_why: Why,
+    /// AES-GCM carried by the CPU's own instructions (AES and carry-less
+    /// multiply): worth offering before ChaCha20 where the cipher is
+    /// negotiated. Without them ChaCha20 is the cheaper one by far.
+    pub aes: bool,
+    pub aes_why: Why,
+}
+
+impl Paths {
+    /// The plain paths, whatever the CPU: what a board without a float
+    /// unit or AES instructions runs.
+    pub const PLAIN: Paths = Paths {
+        float: false,
+        float_why: Why::NotFound,
+        aes: false,
+        aes_why: Why::NotFound,
+    };
+
+    pub fn choose(features: Features, build: Build) -> Self {
+        let pick = |found: bool, allowed: bool| match (found, allowed) {
+            (_, false) => (false, Why::BuiltWithout),
+            (true, true) => (true, Why::Found),
+            (false, true) => (false, Why::NotFound),
+        };
+        let (float, float_why) = pick(features.fpu, build.fpu);
+        let (aes, aes_why) = pick(features.aes && features.pmull, build.hw_crypto);
+        Self {
+            float,
+            float_why,
+            aes,
+            aes_why,
+        }
+    }
+
+    /// What this build takes on this CPU.
+    pub fn detect() -> Self {
+        Self::choose(Features::detect(), Build::this())
+    }
+}
+
+impl fmt::Display for Paths {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let float = match (self.float, self.float_why) {
+            (true, _) => "float (a float unit found)",
+            (false, Why::BuiltWithout) => "fixed point (a no-fpu build)",
+            (false, _) => "fixed point (no float unit)",
+        };
+        let aes = match (self.aes, self.aes_why) {
+            (true, _) => "AES-GCM first (AES and carry-less multiply instructions found)",
+            (false, Why::BuiltWithout) => "ChaCha20 (a no-hw-crypto build)",
+            (false, _) => "ChaCha20 (no AES instructions)",
+        };
+        write!(f, "audio decoding {float}; negotiated ciphers {aes}")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
@@ -191,5 +288,80 @@ mod tests {
     #[test]
     fn detect_counts_a_core() {
         assert!(Features::detect().cores >= 1);
+    }
+
+    fn cpu(fpu: bool, aes: bool, pmull: bool) -> Features {
+        Features {
+            fpu,
+            aes,
+            pmull,
+            cores: 1,
+            ..Features::default()
+        }
+    }
+
+    const ALL: Build = Build {
+        fpu: true,
+        hw_crypto: true,
+    };
+
+    #[test]
+    fn the_faster_paths_are_taken_where_the_cpu_has_them() {
+        // Raspberry Pi 5: everything.
+        let p = Paths::choose(cpu(true, true, true), ALL);
+        assert_eq!((p.float, p.float_why), (true, Why::Found));
+        assert_eq!((p.aes, p.aes_why), (true, Why::Found));
+        // T113 and F133-B: a float unit, no AES instructions.
+        let p = Paths::choose(cpu(true, false, false), ALL);
+        assert_eq!((p.float, p.aes), (true, false));
+        assert_eq!(p.aes_why, Why::NotFound);
+        // F1C200s: neither, and the paths are the plain ones.
+        assert_eq!(Paths::choose(cpu(false, false, false), ALL), Paths::PLAIN);
+        // AES without the multiply GCM needs is not enough, nor the
+        // multiply alone.
+        assert!(!Paths::choose(cpu(true, true, false), ALL).aes);
+        assert!(!Paths::choose(cpu(true, false, true), ALL).aes);
+    }
+
+    #[test]
+    fn a_build_without_them_takes_the_plain_paths_whatever_the_cpu() {
+        let all = cpu(true, true, true);
+        let no_fpu = Build {
+            fpu: false,
+            hw_crypto: true,
+        };
+        let p = Paths::choose(all, no_fpu);
+        assert_eq!((p.float, p.float_why), (false, Why::BuiltWithout));
+        assert!(p.aes);
+        let no_crypto = Build {
+            fpu: true,
+            hw_crypto: false,
+        };
+        let p = Paths::choose(all, no_crypto);
+        assert!(p.float);
+        assert_eq!((p.aes, p.aes_why), (false, Why::BuiltWithout));
+        let neither = Build {
+            fpu: false,
+            hw_crypto: false,
+        };
+        for cpu in [all, cpu(false, false, false)] {
+            let p = Paths::choose(cpu, neither);
+            assert_eq!((p.float, p.aes), (false, false));
+            assert_eq!(p.float_why, Why::BuiltWithout);
+            assert_eq!(p.aes_why, Why::BuiltWithout);
+        }
+    }
+
+    #[test]
+    fn this_build_follows_its_cargo_features_and_says_so() {
+        let b = Build::this();
+        assert_eq!(b.fpu, cfg!(not(feature = "no-fpu")));
+        assert_eq!(b.hw_crypto, cfg!(not(feature = "no-hw-crypto")));
+        let said = Paths::choose(cpu(true, true, true), b).to_string();
+        assert_eq!(said.contains("no-fpu"), !b.fpu, "{said}");
+        assert_eq!(said.contains("no-hw-crypto"), !b.hw_crypto, "{said}");
+        let plain = Paths::PLAIN.to_string();
+        assert!(plain.contains("fixed point (no float unit)"), "{plain}");
+        assert!(plain.contains("ChaCha20 (no AES instructions)"), "{plain}");
     }
 }

@@ -28,7 +28,7 @@ use lehu_usb::Id;
 use crate::consts::*;
 use crate::frame::{Assembler, Class, Desync, Header};
 use crate::proto::{self, Offer};
-use crate::tls::Tls;
+use crate::tls::{Suites, Tls};
 use crate::transport::UsbTuning;
 
 /// The body an outgoing message can carry: the TLS handshake's client
@@ -62,7 +62,10 @@ pub enum NativeAnswer {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub offer: Offer,
-    pub force_chacha20: bool,
+    /// What the phone is offered for the TLS session. From the settings
+    /// alone it is the software cipher unless they say otherwise; the
+    /// program sets it again with what the CPU has (`Suites::choose`).
+    pub suites: Suites,
     pub night: NightMode,
     pub native_answer: NativeAnswer,
     /// Serve a keyframe request by taking the video focus away and giving
@@ -91,7 +94,7 @@ impl Config {
                 // The driver knows the panel.
                 panel: None,
             },
-            force_chacha20: s.android_auto.force_chacha20,
+            suites: Suites::choose(s.android_auto.cipher(), false),
             night: s.display.night_mode,
             native_answer: NativeAnswer::Native,
             keyframe_by_focus: false,
@@ -1386,10 +1389,10 @@ pub(crate) mod tests {
             let phase = Arc::new(AtomicU8::new(0));
             let name = Arc::new(OnceLock::new());
             let identity = Arc::new(OnceLock::new());
-            let force = config.force_chacha20;
+            let suites = config.suites;
             let mut m = Machine::new(
                 config,
-                Tls::new(force).unwrap(),
+                Tls::new(suites).unwrap(),
                 Arc::clone(&outbox),
                 ports,
                 Box::new(FakeSinks(Arc::clone(&sunk))),

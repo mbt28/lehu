@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mehmet Tekbas
 //! AAC-LC through the C helper (`csrc/aac.c`) on libavcodec's fixed-point
-//! decoder. Without ffmpeg's headers on the host the stub below takes its
-//! place and every open fails.
+//! decoder (`aac_fixed`), or on its float one (`aac`) where the CPU has a
+//! float unit and the caller says so (`lehu_core::cpu::Paths::float`).
+//! Without ffmpeg's headers on the host the stub below takes its place and
+//! every open fails.
 
 /// The longest access unit taken: AAC-LC's own bound is 6144 bits per
 /// channel, far below this.
@@ -25,8 +27,13 @@ mod real {
     }
 
     unsafe extern "C" {
-        fn lehu_aac_open(rate: c_int, channels: c_int, err: *mut c_char, errlen: usize)
-        -> *mut Dec;
+        fn lehu_aac_open(
+            rate: c_int,
+            channels: c_int,
+            prefer_float: c_int,
+            err: *mut c_char,
+            errlen: usize,
+        ) -> *mut Dec;
         fn lehu_aac_name(d: *const Dec) -> *const c_char;
         fn lehu_aac_decode(
             d: *mut Dec,
@@ -61,9 +68,17 @@ mod real {
     unsafe impl Send for AacDecoder {}
 
     impl AacDecoder {
-        /// A decoder for a stream of `rate` Hz, `channels` channels (the
-        /// AudioSpecificConfig is built from them; Apple sends none).
+        /// A fixed-point decoder for a stream of `rate` Hz, `channels`
+        /// channels (the AudioSpecificConfig is built from them; Apple
+        /// sends none).
         pub fn new(rate: u32, channels: u8) -> Result<Self, Error> {
+            Self::with(rate, channels, false)
+        }
+
+        /// The same, by the float decoder when `float`. The library's
+        /// other decoder is taken where it lacks the one asked for, and
+        /// a float one on a CPU that was to have the fixed one is said.
+        pub fn with(rate: u32, channels: u8, float: bool) -> Result<Self, Error> {
             if channels != 1 && channels != 2 {
                 return Err(Error::Format("AAC channels: 1 or 2"));
             }
@@ -73,7 +88,13 @@ mod real {
             let mut err = [0 as c_char; 96];
             // SAFETY: err is a writable buffer of the length given.
             let raw = unsafe {
-                lehu_aac_open(rate_c, c_int::from(channels), err.as_mut_ptr(), err.len())
+                lehu_aac_open(
+                    rate_c,
+                    c_int::from(channels),
+                    c_int::from(float),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
             };
             let Some(raw) = NonNull::new(raw) else {
                 log::error!("aac: {}", message(&err));
@@ -82,15 +103,28 @@ mod real {
                     code: -libc::EINVAL,
                 });
             };
-            Ok(AacDecoder {
+            let d = AacDecoder {
                 raw,
                 rate,
                 channels,
                 scratch: vec![0; MAX_UNIT + PADDING],
-            })
+            };
+            if !float && !d.is_fixed() {
+                log::warn!(
+                    "aac: this libavcodec has no aac_fixed; \"{}\" computes in floating point",
+                    d.name()
+                );
+            }
+            Ok(d)
         }
 
-        /// ffmpeg's name for the decoder in use ("aac_fixed" on the board).
+        /// Whether the decoder in use is the fixed-point one.
+        pub fn is_fixed(&self) -> bool {
+            self.name() == "aac_fixed"
+        }
+
+        /// ffmpeg's name for the decoder in use: "aac_fixed", or "aac",
+        /// the float one.
         pub fn name(&self) -> String {
             // SAFETY: open; the name is a static string.
             unsafe { CStr::from_ptr(lehu_aac_name(self.raw.as_ptr())) }
@@ -169,6 +203,14 @@ mod stub {
             Err(Error::Unavailable("libavcodec"))
         }
 
+        pub fn with(_rate: u32, _channels: u8, _float: bool) -> Result<Self, Error> {
+            Err(Error::Unavailable("libavcodec"))
+        }
+
+        pub fn is_fixed(&self) -> bool {
+            false
+        }
+
         pub fn name(&self) -> String {
             String::new()
         }
@@ -235,5 +277,38 @@ mod tests {
             Err(Error::NoRoom)
         ));
         assert!(AacDecoder::new(48000, 3).is_err());
+    }
+
+    /// Both decoders, where the library has both: the one asked for is the
+    /// one taken, and silence is silence from either.
+    #[test]
+    fn the_float_decoder_is_taken_when_asked_for_and_the_fixed_one_otherwise() {
+        if !available() {
+            eprintln!("no ffmpeg on this host: AAC tests skipped");
+            return;
+        }
+        let fixed = AacDecoder::with(48000, 2, false).expect("decoder");
+        let float = AacDecoder::with(48000, 2, true).expect("decoder");
+        if fixed.name() == float.name() {
+            eprintln!("this libavcodec has only \"{}\"", fixed.name());
+            return;
+        }
+        assert_eq!(fixed.name(), "aac_fixed");
+        assert!(fixed.is_fixed());
+        assert_eq!(float.name(), "aac");
+        assert!(!float.is_fixed());
+        assert_eq!(AacDecoder::new(48000, 2).unwrap().name(), "aac_fixed");
+        for mut d in [fixed, float] {
+            let mut seg = Segment::with_capacity(2 * 1024);
+            let mut frames = 0;
+            for _ in 0..3 {
+                frames += d.decode(&SILENT_UNIT, &mut seg).expect("decoded");
+                if frames > 0 {
+                    break;
+                }
+            }
+            assert_eq!(frames, 1024, "{}", d.name());
+            assert!(seg.is_silent(4), "{}", d.name());
+        }
     }
 }

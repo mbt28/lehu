@@ -37,6 +37,9 @@ pub struct Audio {
     /// Each stream's level in Q15, by `slot` (music, navigation, alerts,
     /// calls); read by the sessions' sinks, set live from the screens.
     levels: Arc<[AtomicI32; 4]>,
+    /// The sessions' decoders compute in floating point where there is a
+    /// choice (`lehu_core::cpu::Paths::float`).
+    float: bool,
 }
 
 /// The microphone's PCM: its own setting, or the output's card.
@@ -54,7 +57,7 @@ fn q15_of(percent: u32) -> i32 {
 }
 
 impl Audio {
-    pub fn start(settings: &AudioSettings) -> Self {
+    pub fn start(settings: &AudioSettings, float: bool) -> Self {
         let volume = Arc::new(Volume::open(settings));
         let main = Arc::new(Queue::new(MAIN_DEPTH));
         let aux = Arc::new(Queue::new(AUX_DEPTH));
@@ -77,6 +80,7 @@ impl Audio {
             mic_device: Arc::new(Mutex::new(mic_device_of(settings))),
             mic_gain: settings.mic_gain,
             levels: Arc::new(std::array::from_fn(|_| AtomicI32::new(32768))),
+            float,
         }
         .with_levels(settings)
     }
@@ -149,7 +153,7 @@ impl Audio {
             main: Arc::clone(&self.main),
             aux: Arc::clone(&self.aux),
             levels: Arc::clone(&self.levels),
-            decoders: Mutex::new(Decoders::default()),
+            decoders: Mutex::new(Decoders::new(self.float)),
             mic_out: mic,
             mic: Mutex::new(None),
             device: Arc::clone(&self.mic_device),
@@ -201,13 +205,17 @@ impl Audio {
 struct Decoders {
     slots: [Option<(AudioFormat, Decoder)>; 4],
     scratch: Segment,
+    /// The decoders that compute in floating point, where there is a
+    /// choice: the CPU has a float unit.
+    float: bool,
 }
 
-impl Default for Decoders {
-    fn default() -> Self {
+impl Decoders {
+    fn new(float: bool) -> Self {
         Self {
             slots: Default::default(),
             scratch: Segment::with_capacity(SEGMENT_SAMPLES),
+            float,
         }
     }
 }
@@ -269,7 +277,7 @@ impl Sinks for SessionSink {
             .as_ref()
             .is_none_or(|(f, _)| *f != format)
         {
-            match Decoder::open(format) {
+            match Decoder::open_with(format, decoders.float) {
                 Ok(d) => decoders.slots[at] = Some((format, d)),
                 Err(e) => {
                     log::warn!("audio: {kind:?} {format:?}: {e}");
@@ -278,7 +286,7 @@ impl Sinks for SessionSink {
                 }
             }
         }
-        let Decoders { slots, scratch } = &mut *decoders;
+        let Decoders { slots, scratch, .. } = &mut *decoders;
         let Some((_, decoder)) = &mut slots[at] else {
             return;
         };

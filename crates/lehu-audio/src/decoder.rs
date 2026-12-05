@@ -30,8 +30,15 @@ pub enum Decoder {
 }
 
 impl Decoder {
-    /// A decoder for a stream of `format`.
+    /// A decoder for a stream of `format`, computing in fixed point.
     pub fn open(format: AudioFormat) -> Result<Decoder, Error> {
+        Self::open_with(format, false)
+    }
+
+    /// The same; `float` takes the decoders that compute in floating
+    /// point where there is a choice (`lehu_core::cpu::Paths::float`).
+    /// That is AAC: libopus is one or the other as the image built it.
+    pub fn open_with(format: AudioFormat, float: bool) -> Result<Decoder, Error> {
         if format.channels != 1 && format.channels != 2 {
             return Err(Error::Format("audio channels: 1 or 2"));
         }
@@ -43,7 +50,9 @@ impl Decoder {
                 format: Format::new(format.rate, format.channels),
                 upmix: false,
             },
-            AudioCodec::AacLc => Decoder::Aac(AacDecoder::new(format.rate, format.channels)?),
+            AudioCodec::AacLc => {
+                Decoder::Aac(AacDecoder::with(format.rate, format.channels, float)?)
+            }
             AudioCodec::Opus => Decoder::Opus(OpusDecoder::new(
                 format.rate,
                 format.channels,

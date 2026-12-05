@@ -278,6 +278,7 @@ impl Driver {
         audio: Arc<Audio>,
         bt: Option<Arc<lehu_bt::Manager>>,
         state_dir: PathBuf,
+        paths: lehu_core::cpu::Paths,
     ) -> Self {
         let video = Arc::new(Queue::new(VIDEO_DEPTH));
         let recycle = Arc::new(Queue::new(RECYCLE_DEPTH));
@@ -304,6 +305,22 @@ impl Driver {
         };
         let wifi = Some(settings.wifi.clone());
         let mut android = lehu_aa::Config::from_settings(settings);
+        // The cipher by what the CPU carries, unless the settings say.
+        android.suites = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths.aes);
+        log::info!(
+            "android auto: offering {} (android-auto.cipher = {:?}{})",
+            match android.suites {
+                lehu_aa::tls::Suites::Chacha20 => "ChaCha20-Poly1305 alone",
+                lehu_aa::tls::Suites::AesFirst => "AES-GCM first, then ChaCha20-Poly1305",
+            },
+            settings.android_auto.cipher,
+            match settings.android_auto.force_chacha20 {
+                Some(force)
+                    if settings.android_auto.cipher == lehu_core::settings::Cipher::Auto =>
+                    format!(", force-chacha20 = {force}"),
+                _ => String::new(),
+            }
+        );
         // A panel of another shape than the picture's gets its middle.
         android.offer.panel = display.as_ref().map(|d| (d.width(), d.height()));
         android.offer.fit(decoders, settings.display.codec);
@@ -2058,8 +2075,16 @@ mod tests {
     fn test_driver() -> Driver {
         let wake = Arc::new(Wake::new().unwrap());
         let settings = Settings::default();
-        let audio = Arc::new(Audio::start(&settings.audio));
-        let mut d = Driver::new(wake, None, &settings, audio, None, std::env::temp_dir());
+        let audio = Arc::new(Audio::start(&settings.audio, false));
+        let mut d = Driver::new(
+            wake,
+            None,
+            &settings,
+            audio,
+            None,
+            std::env::temp_dir(),
+            lehu_core::cpu::Paths::PLAIN,
+        );
         d.registry = Registry::in_memory();
         d.wifi = None; // no listeners to start in the tests
         d.restart_at = None;

@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Mehmet Tekbas
 //! Wired Android Auto on the board without the rest of LEHU: switches the
 //! phone that is plugged in, runs the session, logs what it reports and
-//! counts the video and audio, until Ctrl-C. `aa` alone, or `aa chacha`
-//! to force ChaCha20-Poly1305.
+//! counts the video and audio, until Ctrl-C. `aa` alone offers what the
+//! CPU carries best, `aa chacha` ChaCha20-Poly1305 alone, `aa aes` AES-GCM
+//! first.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,10 +37,16 @@ fn main() {
     let mut settings = lehu_core::settings::Settings::default();
     settings.system.log_level = lehu_core::settings::LogLevel::Debug;
     if std::env::args().any(|a| a == "chacha") {
-        settings.android_auto.force_chacha20 = true;
+        settings.android_auto.cipher = lehu_core::settings::Cipher::Chacha20;
+    }
+    if std::env::args().any(|a| a == "aes") {
+        settings.android_auto.cipher = lehu_core::settings::Cipher::Aes;
     }
     lehu_core::log::init(settings.system.log_level);
-    let config = lehu_aa::Config::from_settings(&settings);
+    let paths = lehu_core::cpu::Paths::detect();
+    let mut config = lehu_aa::Config::from_settings(&settings);
+    config.suites = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths.aes);
+    println!("{paths}; offering {:?}", config.suites);
     let wake = Arc::new(lehu_core::poll::Wake::new().expect("eventfd"));
     let video = Arc::new(Queue::new(8));
     let recycle = Arc::new(Queue::new(8));

@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# `cargo build -p lehu --features no-fpu,no-hw-crypto`: the plain paths
+# whatever the CPU has (crates/lehu-core/src/cpu.rs).
+[features]
+no-fpu = ["lehu-core/no-fpu"]
+no-hw-crypto = ["lehu-core/no-hw-crypto"]
+
 [dependencies]
 lehu-aa = { path = "../crates/lehu-aa" }
 lehu-audio = { path = "../crates/lehu-audio" }

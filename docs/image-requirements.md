@@ -59,6 +59,36 @@ packaging in [packaging/](../packaging) sets all of this up.
 No fonts or fontconfig are needed: the UI's glyphs are built into the
 binary.
 
+### The float unit and hardware crypto
+
+LEHU takes the faster paths where the CPU has them and says which in the
+first lines of its log (`lehu --cpu` prints the same). Part of it is the
+image's to build:
+
+- **libopus**: fixed point (`--enable-fixed-point`) for a CPU without a
+  float unit, the float build for one with. LEHU cannot choose between
+  them at run time; it reads the library's version string ("-fixed") and
+  warns of a float build on a CPU without a float unit.
+- **ffmpeg**: both AAC decoders, `aac_fixed` and `aac`
+  (`--enable-decoder=aac,aac_fixed` where the decoders are listed one by
+  one). LEHU takes `aac` on a CPU with a float unit and `aac_fixed` on
+  one without, and the other where the library has only one; a float
+  decoder on a CPU without a float unit is slow (it took 61 % of the
+  F1C200s's core) and is warned of.
+- **OpenSSL** with its assembly (not `no-asm`): it carries ChaCha20 and
+  AES-GCM by the CPU's instructions where there are any, found by itself.
+- **The SoC's crypto engine** (optional; nothing uses it yet): the
+  kernel's driver for it (`CONFIG_CRYPTO_DEV_SUN8I_CE` for the D1's,
+  with its device tree node enabled) and the sockets a program reaches it
+  through: `CONFIG_CRYPTO_USER_API_SKCIPHER`, `CONFIG_CRYPTO_USER_API_AEAD`
+  and `CONFIG_CRYPTO_USER_API_HASH`. LEHU names what it finds in its log
+  ("kernel crypto: ..."), and the `hwbench` example measures it; whether
+  any traffic should go through it is decided from that figure.
+
+A build with the cargo features `no-fpu` or `no-hw-crypto`
+(`cargo build --release -p lehu --features no-fpu,no-hw-crypto`) takes the
+fixed-point decoder and ChaCha20 whatever the CPU has.
+
 ## User and permissions
 
 LEHU runs as an unprivileged user: `lehu` on the Buildroot and Yocto

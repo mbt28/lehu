@@ -119,6 +119,22 @@ pub enum VideoCodec {
     Hevc,
 }
 
+/// The cipher offered to an Android phone for the TLS session, of which
+/// the phone takes its pick. `Auto` follows the CPU: AES-GCM first where
+/// it has AES and carry-less multiply instructions (ChaCha20 still
+/// offered), ChaCha20-Poly1305 alone where it has not, since AES-GCM in
+/// software costs four times as much.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cipher {
+    Auto,
+    /// ChaCha20-Poly1305 alone, whatever the CPU has.
+    Chacha20,
+    /// AES-GCM first and everything else after it, whatever the CPU has:
+    /// for a phone that refuses ChaCha20.
+    Aes,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct Display {
@@ -197,9 +213,25 @@ pub struct AndroidAuto {
     pub product_id: u32,
     pub accessory_timeout_ms: u32,
     pub max_unacked: u32,
-    /// Offer only ChaCha20-Poly1305 for the TLS session: far cheaper than
-    /// AES-GCM on a CPU without AES instructions.
-    pub force_chacha20: bool,
+    /// The cipher offered for the TLS session.
+    pub cipher: Cipher,
+    /// The key `cipher` took over from, still read from the files that
+    /// have it and heeded while `cipher` is `auto`: true is `chacha20`,
+    /// false is `aes` (what it offered when off). Absent from new files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_chacha20: Option<bool>,
+}
+
+impl AndroidAuto {
+    /// `cipher`, or what an old file's `force-chacha20` says while
+    /// `cipher` is `auto`.
+    pub fn cipher(&self) -> Cipher {
+        match (self.cipher, self.force_chacha20) {
+            (Cipher::Auto, Some(true)) => Cipher::Chacha20,
+            (Cipher::Auto, Some(false)) => Cipher::Aes,
+            (cipher, _) => cipher,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -506,7 +538,8 @@ impl Default for AndroidAuto {
             product_id: 0,
             accessory_timeout_ms: 5000,
             max_unacked: 16,
-            force_chacha20: true,
+            cipher: Cipher::Auto,
+            force_chacha20: None,
         }
     }
 }
@@ -764,6 +797,7 @@ impl Settings {
         all.display.width = Some(0);
         all.display.height = Some(0);
         all.audio.volume = Some(0);
+        all.android_auto.force_chacha20 = Some(true);
         all.map.home = Some(MapPlace::default());
         all.map.work = Some(MapPlace::default());
         Table::try_from(all).expect("the schema serializes")
@@ -1200,6 +1234,45 @@ mod tests {
         }
         assert!(toml::from_str::<Settings>("[display]\nrotate = 180").is_err());
         assert!(toml::from_str::<Settings>("[display]\nrotate = \"left\"").is_err());
+    }
+
+    #[test]
+    fn the_cipher_names_and_the_key_it_took_over_from() {
+        let aa = |text: &str| {
+            let table = parse(text, Path::new("test.toml")).unwrap();
+            assert_eq!(unknown_key(&table, &Settings::schema_table(), ""), None);
+            let mut merged = Settings::defaults_table();
+            merge(&mut merged, table);
+            let s: Settings = Value::Table(merged).try_into().unwrap();
+            s.android_auto
+        };
+        // Nothing said: the CPU decides.
+        assert_eq!(aa("").cipher(), Cipher::Auto);
+        assert_eq!(aa("").force_chacha20, None);
+        for (name, cipher) in [
+            ("auto", Cipher::Auto),
+            ("chacha20", Cipher::Chacha20),
+            ("aes", Cipher::Aes),
+        ] {
+            let got = aa(&format!("[android-auto]\ncipher = \"{name}\""));
+            assert_eq!(got.cipher(), cipher);
+        }
+        assert!(toml::from_str::<Settings>("[android-auto]\ncipher = \"des\"").is_err());
+        // A file from before `cipher` loads and means what it meant.
+        let old = aa("[android-auto]\nforce-chacha20 = true");
+        assert_eq!(old.cipher(), Cipher::Chacha20);
+        let old = aa("[android-auto]\nforce-chacha20 = false");
+        assert_eq!(old.cipher(), Cipher::Aes);
+        // `cipher`, once said, is the one heeded.
+        let both = aa("[android-auto]\nforce-chacha20 = true\ncipher = \"aes\"");
+        assert_eq!(both.cipher(), Cipher::Aes);
+        let both = aa("[android-auto]\nforce-chacha20 = false\ncipher = \"chacha20\"");
+        assert_eq!(both.cipher(), Cipher::Chacha20);
+        // The old key is written back only where a file had it.
+        assert!(!to_toml(&Settings::default()).contains("force-chacha20"));
+        let mut kept = Settings::default();
+        kept.android_auto.force_chacha20 = Some(true);
+        assert!(to_toml(&kept).contains("force-chacha20 = true"));
     }
 
     #[test]

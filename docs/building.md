@@ -194,7 +194,7 @@ A few tools for bring-up:
 | `lehu --check-config` | validates the settings layers and names the line of an error |
 | `lehu --print-config` | prints the settings in force |
 | `lehu --decoders` | lists the hardware decoders found and what each phone is offered |
-| `lehu --cpu` | prints the CPU features found |
+| `lehu --cpu` | prints the CPU features found, the paths taken for them (float or fixed-point decoding, the cipher offered) and what the kernel's crypto has |
 | `lehu --display-test` | draws on the panel's planes |
 | `lehu --camera-test [SECONDS]` | shows the camera and lists its inputs and levels |
 | `lehu --import PRESET [USERSETTINGS]` | converts FastCarPlay settings files |

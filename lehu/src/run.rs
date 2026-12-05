@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use lehu_camera::Camera;
-use lehu_core::cpu::Features;
+use lehu_core::cpu::{Features, Paths};
 use lehu_core::poll::{Interest, Poller, Timer, Wake};
 use lehu_core::settings::{Loaded, VideoPath};
 use lehu_drm::Display;
@@ -159,9 +159,29 @@ pub enum Exit {
     Power(Power),
 }
 
+/// Which arithmetic the image's audio libraries were built for, which is
+/// not this program's to choose: libopus is fixed point or float as it was
+/// configured, and a float one on a CPU without a float unit is slow.
+fn log_audio_libraries(features: Features) {
+    let opus = lehu_audio::opus_version();
+    if opus.is_empty() {
+        return;
+    }
+    let fixed = lehu_audio::opus_is_fixed(&opus);
+    let build = if fixed { "fixed point" } else { "float" };
+    if fixed || features.fpu {
+        log::info!("opus: {opus}, a {build} build");
+    } else {
+        log::warn!(
+            "opus: {opus}, a {build} build on a CPU without a float unit: \
+             the image should build it with --enable-fixed-point"
+        );
+    }
+}
+
 /// Run until SIGTERM or SIGINT, or until the screens ask to restart or
 /// power down.
-pub fn run(loaded: Loaded, features: Features) -> Exit {
+pub fn run(loaded: Loaded, features: Features, paths: Paths) -> Exit {
     let Loaded {
         settings,
         mut user,
@@ -174,6 +194,9 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     );
+    log::info!("paths: {paths}");
+    log::info!("kernel crypto: {}", lehu_core::kcrypto::probe());
+    log_audio_libraries(features);
     match user.create_if_missing() {
         Ok(true) => log::info!("settings: made {}", user.path().display()),
         Ok(false) => log::info!("settings: {}", user.path().display()),
@@ -257,7 +280,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
     // The audio runs for the program's lifetime, shared by the screens and
     // the sessions. The protocols' state (pairings, identities) lives
     // beside the user's settings file.
-    let audio = Arc::new(Audio::start(&settings.audio));
+    let audio = Arc::new(Audio::start(&settings.audio, paths.float));
     let state_dir = user.path().parent().map_or_else(
         || std::path::PathBuf::from("/var/lib/lehu"),
         std::path::Path::to_path_buf,
@@ -346,6 +369,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         Arc::clone(&audio),
         bt.clone(),
         state_dir,
+        paths,
     );
     let mut bt_session_active = false;
     let mut status_file = crate::status::StatusFile::new("/run/lehu/status.json");
