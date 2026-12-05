@@ -1370,7 +1370,30 @@ fn event_loop(av: &Arc<Av>, mut stream: TcpStream, stop: &AtomicBool) {
 /// decrypted out of it, so it holds about one frame at a time.
 const ACC_BYTES: usize = 256 * 1024;
 
-fn screen_loop(av: &Arc<Av>, mut stream: TcpStream, stream_id: i64, stop: &AtomicBool) {
+/// The most one read of the screen stream takes.
+const SCREEN_READ: usize = 32 * 1024;
+
+/// One read from the socket onto the end of `acc`, into room that is made
+/// but not filled first: zeroing 32 KB before every read was a loop of
+/// that many bytes each time in the size-tuned build, for a read that
+/// then wrote over them. `acc` grows by what was read (0: the phone
+/// closed) and is as it was on an error, a timeout among them.
+fn read_more(stream: &impl AsRawFd, acc: &mut Vec<u8>, most: usize) -> io::Result<usize> {
+    acc.reserve(most);
+    let room = acc.spare_capacity_mut();
+    let most = most.min(room.len());
+    // SAFETY: the kernel writes at most `most` bytes into the room
+    // reserved, which is `acc`'s own.
+    let n = unsafe { libc::recv(stream.as_raw_fd(), room.as_mut_ptr().cast(), most, 0) };
+    let Ok(n) = usize::try_from(n) else {
+        return Err(io::Error::last_os_error());
+    };
+    // SAFETY: recv wrote `n` bytes, `n <= most`, after the length.
+    unsafe { acc.set_len(acc.len() + n.min(most)) };
+    Ok(n)
+}
+
+fn screen_loop(av: &Arc<Av>, stream: TcpStream, stream_id: i64, stop: &AtomicBool) {
     let s = &av.s;
     let key = stream_key(&av.secret, stream_id, "DataStream-Output-Encryption-Key");
     let aead = ChaChaStream::new(&key);
@@ -1399,14 +1422,9 @@ fn screen_loop(av: &Arc<Av>, mut stream: TcpStream, stream_id: i64, stop: &Atomi
         u
     };
     'stream: while av.running() && !stop.load(Ordering::Acquire) {
-        let have = acc.len();
-        acc.resize(have + 32 * 1024, 0);
-        let n = match stream.read(&mut acc[have..]) {
-            Ok(0) => {
-                acc.truncate(have);
-                break;
-            }
-            Ok(n) => n,
+        match read_more(&stream, &mut acc, SCREEN_READ) {
+            Ok(0) => break,
+            Ok(_) => {}
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1415,16 +1433,13 @@ fn screen_loop(av: &Arc<Av>, mut stream: TcpStream, stream_id: i64, stop: &Atomi
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                acc.truncate(have);
                 continue;
             }
             Err(e) => {
                 log::info!("cp-av: screen: {e}");
-                acc.truncate(have);
                 break;
             }
-        };
-        acc.truncate(have + n);
+        }
         let mut off = 0;
         while acc.len() - off >= SCREEN_HEADER {
             let hdr = &acc[off..off + SCREEN_HEADER];
@@ -1879,6 +1894,64 @@ mod tests {
     use lehu_session::{AudioFormat, AudioKind, MicFormat, Ports, Sinks};
 
     use crate::Config;
+
+    /// The screen stream's read: what the phone sent lands after what was
+    /// held, a timeout and an error leave it as it was, a close reads 0.
+    #[test]
+    fn a_read_appends_what_came_and_leaves_the_rest_as_it_was() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut acc = vec![1u8, 2, 3];
+        // Nothing sent yet: the timeout the loop goes round on.
+        let e = read_more(&stream, &mut acc, SCREEN_READ).unwrap_err();
+        assert!(matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert_eq!(acc, [1, 2, 3]);
+        // More than one read takes: the first is cut at the most asked.
+        let sent: Vec<u8> = (0..100_000u32).map(|i| (i * 13 + i / 255) as u8).collect();
+        let writer = {
+            let sent = sent.clone();
+            thread::spawn(move || {
+                phone.write_all(&sent).unwrap();
+                phone
+            })
+        };
+        let mut reads = 0;
+        while acc.len() < 3 + sent.len() {
+            let before = acc.len();
+            match read_more(&stream, &mut acc, SCREEN_READ) {
+                Ok(n) => {
+                    assert!(n > 0 && n <= SCREEN_READ);
+                    assert_eq!(acc.len(), before + n);
+                    reads += 1;
+                }
+                Err(e) => {
+                    assert!(matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ));
+                    assert_eq!(acc.len(), before);
+                }
+            }
+        }
+        assert!(reads >= 4, "100000 bytes in reads of 32 KB at most");
+        assert_eq!(acc[..3], [1, 2, 3]);
+        assert_eq!(acc[3..], sent[..]);
+        // The phone closes: 0, and nothing changes.
+        drop(writer.join().unwrap());
+        assert_eq!(read_more(&stream, &mut acc, SCREEN_READ).unwrap(), 0);
+        assert_eq!(acc.len(), 3 + sent.len());
+        // A descriptor that is no socket is an error, not a panic.
+        let file = std::fs::File::open("/proc/self/stat").unwrap();
+        assert!(read_more(&file, &mut acc, 16).is_err());
+        assert_eq!(acc.len(), 3 + sent.len());
+    }
 
     /// What the session asked of the microphone.
     struct MicLog(Arc<Mutex<Vec<bool>>>);
