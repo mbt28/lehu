@@ -263,8 +263,7 @@ fn log_android_picture(offer: &lehu_aa::proto::Offer) {
     let (w, h) = offer.size();
     let (x, y, cw, ch) = offer.content();
     log::info!(
-        "android auto: the panel's shape is not {w}x{h}'s: margins {mw}x{mh}, {cw}x{ch} at {x},{y} shown, touch as {:?}",
-        offer.wide_touch
+        "android auto: the panel's shape is not {w}x{h}'s: margins {mw}x{mh}, {cw}x{ch} at {x},{y} shown and touched"
     );
 }
 

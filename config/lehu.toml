@@ -100,11 +100,6 @@ max-unacked = 16
 # on a CPU without AES instructions, which this one is. Off only for a phone
 # that insists on AES-GCM.
 force-chacha20 = true
-# TEMPORARY, to be removed once a phone has answered on the device. On a
-# panel much wider or taller than the picture the phone draws into the
-# middle of it and only that part is shown; a touch is then sent in that
-# part's own pixels ("content") or in the whole picture's ("frame").
-wide-touch = "content"
 
 [wifi]
 interface = "wlan0"

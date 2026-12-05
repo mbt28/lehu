@@ -95,10 +95,8 @@ shape is more than a tenth off the picture's (1600x600, say), the phone is
 sent margins: it draws into the middle of the picture, as wide or as tall
 as the panel's shape, and only that part goes on the plane (1920x720 of
 1080p, 1280x480 of 720p, 800x300 of 480p on that panel). Other panels get
-the whole picture stretched, as before. Until a phone has answered on such
-a panel, `android-auto.wide-touch` says whether touches are sent in that
-part's pixels (`content`) or the whole picture's (`frame`); the key goes
-once that is known.
+the whole picture stretched, as before. Touches are sent in that part's
+own pixels, and the touchscreen is announced that size.
 
 ## Screens
 
