@@ -63,6 +63,8 @@ pub enum Call {
 
 pub struct TestHost {
     pub settings: Settings,
+    /// The largest Android Auto resolution the decoder takes.
+    pub android_tiers: u32,
     pub user: UserFile,
     pub calls: Vec<Call>,
 
@@ -174,6 +176,7 @@ impl TestHost {
         let loaded = settings::load(&paths).expect("the defaults load");
         Self {
             settings: loaded.settings,
+            android_tiers: 3,
             user: loaded.user,
             calls: Vec::new(),
             status: String::new(),
@@ -492,6 +495,10 @@ impl Host for TestHost {
 
     fn map_cursor_available(&self) -> bool {
         true
+    }
+
+    fn android_tiers(&self) -> u32 {
+        self.android_tiers
     }
 
     fn mouse_available(&self) -> bool {

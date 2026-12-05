@@ -140,6 +140,9 @@ pub struct Driver {
     carplay: Option<lehu_cp::Config>,
     /// Android Auto's configuration.
     android: lehu_aa::Config,
+    /// `display.codec` as the driver started with it: what the offer is
+    /// fitted to again when the resolution changes.
+    android_codec: lehu_core::settings::VideoCodec,
     /// When the driver started: an accessory seen in the first moments
     /// was left behind by an earlier run and is reset, not started on.
     started_at: u64,
@@ -311,6 +314,7 @@ impl Driver {
             audio,
             carplay,
             android,
+            android_codec: settings.display.codec,
             started_at: clock::now_ms(),
             aa_hold: false,
             aa_closed_at: 0,
@@ -1195,15 +1199,34 @@ impl Driver {
         }
         self.android.offer.fps = fps;
         log::info!("android auto: {fps} fps from now on");
+        self.android_offer_changed("the frame rate changed");
+    }
+
+    /// Android Auto's resolution (`android-auto.resolution`), live, lowered
+    /// to what the decoder takes; applied as the frame rate is.
+    pub fn set_android_resolution(&mut self, resolution: u32) {
+        let mut offer = self.android.offer;
+        offer.resolution = resolution;
+        offer.fit(lehu_video::caps(), self.android_codec);
+        if offer == self.android.offer {
+            return;
+        }
+        self.android.offer = offer;
+        let (w, h) = offer.size();
+        log::info!("android auto: {w}x{h} from now on");
+        self.android_offer_changed("the resolution changed");
+    }
+
+    fn android_offer_changed(&mut self, why: &str) {
         if self.active() && self.kind() == Some(Kind::AndroidAuto) {
             let phone = self.active_identity();
-            self.end_session("the frame rate changed");
+            self.end_session(why);
             match phone {
                 Some(id) => self.connect_device(&id),
                 None => self.restart_at = Some(clock::now_ms()),
             }
         } else if !self.active() {
-            self.end_waiters("the frame rate changed");
+            self.end_waiters(why);
             self.restart_at = Some(clock::now_ms());
         }
         self.set_status();
@@ -2435,6 +2458,33 @@ mod tests {
         assert_eq!(d.android.offer.fps, fps);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(!d.active());
+    }
+
+    #[test]
+    fn a_new_resolution_starts_a_running_android_auto_session_again() {
+        let mut d = test_driver();
+        let old = d.android.offer;
+        // Unchanged: nothing happens.
+        d.set_android_resolution(old.resolution);
+        assert!(d.restart_at.is_none());
+        // What this system's decoder leaves of another tier.
+        let asked = if old.resolution == 2 { 1 } else { 2 };
+        let mut want = old;
+        want.resolution = asked;
+        want.fit(lehu_video::caps(), d.android_codec);
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut fake = Fake::new(&cmds, &stops);
+        fake.kind = Kind::AndroidAuto;
+        fake.link = Link::Wifi;
+        d.adopt(Box::new(fake));
+        d.set_android_resolution(asked);
+        assert_eq!(d.android.offer, want);
+        // The codecs and the frame rate stay as they were.
+        assert_eq!((want.codecs, want.fps), (old.codecs, old.fps));
+        let restarted = usize::from(want != old);
+        assert_eq!(stops.load(Ordering::SeqCst), restarted);
+        assert_eq!(d.active(), want == old);
     }
 
     #[test]

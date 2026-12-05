@@ -79,7 +79,8 @@ export global Bridge {
     // device-pick says which; on Audio 7-10 the streams' levels -- music,
     // navigation, alerts, calls -- and 11 Output; on Access point 12 Band,
     // 13 Width, 14 Channel, 15 Country; 16 Frame rate; on Map 17 Region, 18
-    // Voice, 19 Cursor size, 20 While turning) and the option shown as taken.
+    // Voice, 19 Cursor size, 20 While turning; on Video 21 Resolution) and
+    // the option shown as taken.
     in property <int> pick;
     in property <int> pick-choice;
     in property <string> device-pick;         // the id of the phone picking
@@ -88,6 +89,8 @@ export global Bridge {
     in property <int> night-choice;           // 0 Day, 1 Night, 2 Auto
     in property <string> fps-label;           // "30 fps" / "60 fps"
     in property <int> fps-choice;             // 0 30 fps, 1 60 fps
+    in property <int> resolution-choice;      // 0 480p, 1 720p, 2 1080p
+    in property <int> resolution-tiers: 3;    // how many of them the decoder takes
     in property <string> volume-label;        // "60%" / "Muted"
     in property <int> volume-level;           // 0..100
     in property <bool> volume-muted;
@@ -2647,7 +2650,7 @@ component ScreenAudio inherits ListPage {
     if Screen.wide: OutputLevel { }
 }
 
-// Night, the phone's frame rate, and the camera: its view shows it full screen
+// Night, the phone's frame rate and resolution, and the camera: its view shows it full screen
 // with the settings column over it.
 component ScreenVideo inherits ListPage {
     title: "Video";
@@ -2681,6 +2684,24 @@ component ScreenVideo inherits ListPage {
         picked(i) => {
             if (Bridge.pick != 16) {
                 Bridge.pick-press(16);
+            }
+            Bridge.pick-option(i);
+        }
+    }
+    // Android Auto's picture, up to what the decoder takes; with one size
+    // there is nothing to choose.
+    if Bridge.resolution-tiers > 1: SegmentRow {
+        ring-key: "resolution";
+        icon: "video";
+        label: "Resolution";
+        options: Bridge.resolution-tiers > 2 ? ["480p", "720p", "1080p"] : ["480p", "720p"];
+        current: Bridge.resolution-choice;
+        choosing: Bridge.pick == 21;
+        choice: Bridge.pick-choice;
+        clicked => { Bridge.pick-press(21); }
+        picked(i) => {
+            if (Bridge.pick != 21) {
+                Bridge.pick-press(21);
             }
             Bridge.pick-option(i);
         }

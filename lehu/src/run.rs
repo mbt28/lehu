@@ -477,7 +477,8 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
 
         driver.drain();
         // A setting changed on the screens applies at once: the output and
-        // the microphone, the Bluetooth name, Android Auto's frame rate.
+        // the microphone, the Bluetooth name, Android Auto's frame rate
+        // and resolution.
         if let Some((osd, _)) = &screens
             && osd.host().settings_generation() != settings_seen
         {
@@ -486,6 +487,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
             let s = host.settings();
             audio.set_devices(&s.audio);
             driver.set_android_fps(s.android_auto.fps);
+            driver.set_android_resolution(s.android_auto.resolution);
             if let Some(bt) = &bt {
                 bt.set_name(&s.bluetooth.name);
             }

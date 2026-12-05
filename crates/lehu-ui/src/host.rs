@@ -594,6 +594,11 @@ pub trait Host {
     fn map_has_position(&self) -> bool {
         false
     }
+    /// The largest Android Auto resolution the decoder takes (1 480p,
+    /// 2 720p, 3 1080p): Settings > Video offers up to it.
+    fn android_tiers(&self) -> u32 {
+        3
+    }
     /// The display has a hardware cursor for the map's position arrow:
     /// Settings > Map offers it.
     fn map_cursor_available(&self) -> bool {

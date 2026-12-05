@@ -4,7 +4,7 @@
 //! Night (day, night, auto), Power (reboot or power off, each asked first,
 //! or cancel: a knob has no Back) and Volume, whose level the knob turns;
 //! on Audio, the streams' levels, Audio buffer and Output; on Video, the
-//! frame rate; on Access point, Band, Width, Channel and Country; on the
+//! frame rate and the resolution; on Access point, Band, Width, Channel and Country; on the
 //! Phones screen, a phone's row (`devices`). Turns and arrows move along
 //! the options, stopping at the ends so a fast spin cannot land anywhere
 //! unexpected; Enter takes the one shown, Back leaves. A level applies at
@@ -42,6 +42,8 @@ pub(super) enum Pick {
     Country,
     /// The phone's frame rate (Video).
     Fps,
+    /// The phone's resolution (Video): 480p, 720p, 1080p.
+    Resolution,
     /// The map's region (Settings > Map).
     Region,
     /// The spoken prompts' voice (Settings > Map).
@@ -70,6 +72,7 @@ impl Pick {
             18 => Pick::Voice,
             19 => Pick::CursorSize,
             20 => Pick::Turning,
+            21 => Pick::Resolution,
             _ => Pick::None,
         }
     }
@@ -93,6 +96,7 @@ impl Pick {
             Pick::Voice => 18,
             Pick::CursorSize => 19,
             Pick::Turning => 20,
+            Pick::Resolution => 21,
         }
     }
 
@@ -218,11 +222,19 @@ impl<H: Host> State<H> {
             Pick::Device => DEVICES,
             Pick::Volume | Pick::Buffer | Pick::Level(_) | Pick::Output => AUDIO,
             Pick::Band | Pick::Width | Pick::Channel | Pick::Country => ACCESS_POINT,
-            Pick::Night | Pick::Fps => VIDEO,
+            Pick::Night | Pick::Fps | Pick::Resolution => VIDEO,
             Pick::Power => SYSTEM,
             Pick::Region | Pick::Voice | Pick::CursorSize | Pick::Turning => MAP_SETTINGS,
             _ => SETTINGS,
         }
+    }
+
+    /// The Resolution row's option in force: the setting, or the largest
+    /// the decoder takes when the setting is beyond it.
+    pub(super) fn resolution_index(&self) -> i32 {
+        let tiers = self.host.android_tiers().clamp(1, 3);
+        let tier = self.host.settings().android_auto.resolution.clamp(1, tiers);
+        tier as i32 - 1
     }
 
     /// How many options the picking row has side by side.
@@ -230,6 +242,7 @@ impl<H: Host> State<H> {
         match self.pick {
             Pick::Device => self.device_options(),
             Pick::Band | Pick::Fps => 2,
+            Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32,
             Pick::Width => self.ap_widths().len() as i32,
             _ if self.pick.listed() => self.pick_list.len() as i32,
             _ => 3,
@@ -266,6 +279,7 @@ impl<H: Host> State<H> {
                 Pick::Band | Pick::Width | Pick::Channel | Pick::Country => self.ap_start(row),
                 Pick::Night => Some(night_index(night)),
                 Pick::Fps => Some(i32::from(self.host.settings().android_auto.fps >= 60)),
+                Pick::Resolution => Some(self.resolution_index()),
                 Pick::CursorSize => Some(cursor_size_index(self.host.settings().map.cursor_size)),
                 Pick::Turning => Some(turning_index(self.host.settings().map.turning)),
                 Pick::Power => Some(2), // Cancel: nothing goes down by accident
@@ -309,6 +323,12 @@ impl<H: Host> State<H> {
                     let want = if taken == 1 { 60 } else { 30 };
                     if (fps >= 60) != (want == 60) {
                         self.persist("android-auto.fps", Value::Integer(want));
+                    }
+                }
+                Pick::Resolution => {
+                    let want = i64::from(taken.clamp(0, 2)) + 1;
+                    if i64::from(self.host.settings().android_auto.resolution) != want {
+                        self.persist("android-auto.resolution", Value::Integer(want));
                     }
                 }
                 Pick::CursorSize => {

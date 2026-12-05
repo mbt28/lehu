@@ -171,6 +171,8 @@ pub struct AppHost {
     changed_at: Option<u64>,
     /// Counts the settings' changes: the loop applies them when it moves.
     settings_gen: u32,
+    /// The largest Android Auto resolution the decoder takes.
+    android_tiers: u32,
     audio: Arc<Audio>,
     bt: Option<Arc<lehu_bt::Manager>>,
     bt_view: BtView,
@@ -347,7 +349,10 @@ impl AppHost {
         }
         let pointer_shown = false;
         let camera = display.map(Camera::new);
+        let android_tiers =
+            lehu_aa::proto::Offer::largest_tier(lehu_video::caps(), settings.display.codec);
         Self {
+            android_tiers,
             settings,
             user,
             image,
@@ -2122,6 +2127,10 @@ impl Host for AppHost {
 
     fn map_offered(&self) -> bool {
         self.map_display.as_ref().is_none_or(|d| d.has_map())
+    }
+
+    fn android_tiers(&self) -> u32 {
+        self.android_tiers
     }
 
     fn map_cursor_available(&self) -> bool {

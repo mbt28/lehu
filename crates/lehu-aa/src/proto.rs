@@ -722,22 +722,9 @@ impl Offer {
     /// the largest tier every offered decoder takes. A codec offered with
     /// no decoder behind it (H.264 as the baseline) holds nothing down.
     pub fn fit(&mut self, caps: &Caps, wanted: VideoCodec) {
-        let mut list = lehu_video::android_codecs(caps, wanted);
-        // A decoder that cannot take the smallest tier is none here.
-        list.retain(|&c| !caps.has(c) || caps.fits(c, 800, 480));
-        if list.is_empty() {
-            list.push(Codec::H264);
-        }
+        let list = decodable(caps, wanted);
         let asked = self.resolution_type() as u32;
-        let mut tier = asked;
-        while tier > 1
-            && list.iter().any(|&c| {
-                let (w, h) = tier_size(tier);
-                caps.has(c) && !caps.fits(c, w, h)
-            })
-        {
-            tier -= 1;
-        }
+        let tier = lowered(caps, &list, asked);
         if tier != asked {
             let (aw, ah) = tier_size(asked);
             let (w, h) = tier_size(tier);
@@ -746,6 +733,37 @@ impl Offer {
         self.resolution = tier;
         self.codecs = [list.first().copied(), list.get(1).copied()];
     }
+
+    /// The largest resolution tier `fit` leaves standing on this system:
+    /// what the screens offer.
+    pub fn largest_tier(caps: &Caps, wanted: VideoCodec) -> u32 {
+        lowered(caps, &decodable(caps, wanted), 3)
+    }
+}
+
+/// The codecs to offer, in order: never none.
+fn decodable(caps: &Caps, wanted: VideoCodec) -> Vec<Codec> {
+    let mut list = lehu_video::android_codecs(caps, wanted);
+    // A decoder that cannot take the smallest tier is none here.
+    list.retain(|&c| !caps.has(c) || caps.fits(c, 800, 480));
+    if list.is_empty() {
+        list.push(Codec::H264);
+    }
+    list
+}
+
+/// `asked` lowered to the largest tier every decoder behind `list` takes.
+fn lowered(caps: &Caps, list: &[Codec], asked: u32) -> u32 {
+    let mut tier = asked;
+    while tier > 1
+        && list.iter().any(|&c| {
+            let (w, h) = tier_size(tier);
+            caps.has(c) && !caps.fits(c, w, h)
+        })
+    {
+        tier -= 1;
+    }
+    tier
 }
 
 fn audio_sink(id: u8, stream: i32, rate: u32, channels: u32) -> Service {
@@ -1075,6 +1093,10 @@ mod tests {
         let mut o = offer();
         o.fit(&f1c, VideoCodec::Auto);
         assert_eq!(o.resolution, 1);
+        // What the screens offer: the largest tier left standing.
+        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto), 3);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto), 2);
+        assert_eq!(Offer::largest_tier(&Caps::none(), VideoCodec::Auto), 3);
 
         // HEVC only (a Pi 5): H.265 offered first, H.264 kept last.
         let pi5 = decoders(&[(Format::Hevc, Some((4096, 4096)))]);

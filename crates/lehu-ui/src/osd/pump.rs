@@ -75,6 +75,15 @@ impl<H: Host> State<H> {
             bridge.set_fps_label(SharedString::from(label));
             bridge.set_fps_choice(i32::from(fps >= 60));
         }
+        let resolution = (
+            self.resolution_index(),
+            self.host.android_tiers().clamp(1, 3) as i32,
+        );
+        if Some(resolution) != self.p_resolution {
+            self.p_resolution = Some(resolution);
+            bridge.set_resolution_choice(resolution.0);
+            bridge.set_resolution_tiers(resolution.1);
+        }
         let map = &self.host.settings().map;
         let cursor = (
             self.host.map_cursor_available(),
