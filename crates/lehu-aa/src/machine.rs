@@ -82,6 +82,7 @@ impl Config {
             // H.264 alone until `Offer::fit` has the system's decoders.
             offer: Offer {
                 resolution: s.android_auto.resolution,
+                max_resolution: s.android_auto.max_resolution,
                 codecs: [Some(Codec::H264), None],
                 fps: s.android_auto.fps,
                 dpi: s.android_auto.dpi,

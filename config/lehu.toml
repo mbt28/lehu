@@ -79,6 +79,10 @@ ultra = true
 # the largest when none does. Whichever is chosen is lowered to what the
 # decoder takes. A larger picture needs more of the decoder's memory.
 resolution = 0
+# The largest of them here, for a board whose video memory (CMA) cannot
+# carry the larger sizes: auto and a size chosen on the screens stop at it,
+# and Settings > Video offers none above it. 1, 2 or 3.
+max-resolution = 3
 fps = 30
 dpi = 120
 # 0 = any phone that answers AOAP; set both to pin one.

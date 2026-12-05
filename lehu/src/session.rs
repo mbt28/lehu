@@ -2581,6 +2581,32 @@ mod tests {
     }
 
     #[test]
+    fn the_boards_largest_resolution_holds_what_the_screens_choose() {
+        let mut d = test_driver();
+        d.android.offer.panel = Some((1600, 600));
+        d.android.offer.max_resolution = 2;
+        // 1080p chosen, and auto, which is 1080p on this panel: 720p at
+        // most, less where this system's decoder takes less.
+        for choice in [3, 0] {
+            d.set_android_resolution(1);
+            d.set_android_resolution(choice);
+            assert_eq!(d.android_resolution, choice);
+            let applied = d.android.offer.resolution;
+            assert!((1..=2).contains(&applied), "{applied}");
+            let words = resolution_words(choice, &d.android.offer);
+            assert!(
+                words.starts_with(if choice == 0 {
+                    "resolution auto, "
+                } else {
+                    "resolution 1080p, "
+                }),
+                "{words}"
+            );
+            assert!(!words.contains("1920x1080"), "{words}");
+        }
+    }
+
+    #[test]
     fn a_wide_panel_shows_android_autos_content_area_only() {
         let mut d = test_driver();
         d.android.offer.resolution = 3;

@@ -7,7 +7,14 @@ packaging in [packaging/](../packaging) sets all of this up.
 
 - DRM/KMS with an overlay plane, and a V4L2 stateless (request API) video
   decoder such as cedrus, with enough CMA for one decoding session
-  (24 MiB at 800 × 480).
+  (24 MiB at 800 × 480). Android Auto's picture is 800 × 480,
+  1280 × 720 or 1920 × 1080, by default the smallest that covers the
+  panel, and each size needs more of that memory than the one before;
+  doubly so where the decoder turns the picture for a panel on its side.
+  A board whose CMA cannot carry the larger sizes says so with
+  `max-resolution = 1` or `2` under `[android-auto]` in
+  `/etc/lehu/lehu.toml`: nothing above it is used or offered on the
+  screens.
 - USB host with `cdc_ncm` and `ipheth` (wired CarPlay's network link),
   IPv6, and the Android accessory mode from user space (usbfs).
 - `i2c-dev` for the MFi coprocessor; `evdev` and `uhid` for touch and

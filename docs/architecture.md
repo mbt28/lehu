@@ -88,7 +88,9 @@ scales them to the panel.
 
 Android Auto's pictures come in three sizes near 16:9;
 `android-auto.resolution` names one, or 0 (as shipped) takes the smallest
-whose shown part covers the panel. On a panel whose
+whose shown part covers the panel; neither goes above
+`android-auto.max-resolution`, which an image sets for a board whose
+video memory cannot carry the larger sizes. On a panel whose
 shape is more than a tenth off the picture's (1600x600, say), the phone is
 sent margins: it draws into the middle of the picture, as wide or as tall
 as the panel's shape, and only that part goes on the plane (1920x720 of

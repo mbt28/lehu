@@ -132,6 +132,7 @@ fn proto_seeds() -> Vec<Vec<u8>> {
     // Two video configurations, as a board decoding both codecs offers.
     let offer = proto::Offer {
         resolution: 1,
+        max_resolution: 3,
         codecs: [
             Some(lehu_session::Codec::H264),
             Some(lehu_session::Codec::Hevc),

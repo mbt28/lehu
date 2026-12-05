@@ -171,8 +171,9 @@ pub struct AppHost {
     changed_at: Option<u64>,
     /// Counts the settings' changes: the loop applies them when it moves.
     settings_gen: u32,
-    /// The largest Android Auto resolution the decoder takes, and the
-    /// one Auto means on this panel, within it.
+    /// The largest Android Auto resolution the decoder takes and the board
+    /// allows (`android-auto.max-resolution`), and the one Auto means on
+    /// this panel, within it.
     android_tiers: u32,
     android_auto_tier: u32,
     audio: Arc<Audio>,
@@ -350,8 +351,11 @@ impl AppHost {
             d.set_canvas_area(w, h);
         }
         let pointer_shown = false;
-        let android_tiers =
-            lehu_aa::proto::Offer::largest_tier(lehu_video::caps(), settings.display.codec);
+        let android_tiers = lehu_aa::proto::Offer::largest_tier(
+            lehu_video::caps(),
+            settings.display.codec,
+            settings.android_auto.max_resolution,
+        );
         let android_auto_tier =
             lehu_aa::proto::auto_tier(display.as_ref().map(|d| (d.width(), d.height())))
                 .min(android_tiers);

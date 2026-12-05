@@ -202,6 +202,9 @@ pub struct AndroidAuto {
     /// 0 = auto, the smallest that covers the panel; 1 = 800x480,
     /// 2 = 1280x720, 3 = 1920x1080.
     pub resolution: u32,
+    /// The largest of them this board's video memory carries: auto and a
+    /// chosen size stop at it. For the image, not on the screens.
+    pub max_resolution: u32,
     pub fps: u32,
     pub dpi: u32,
     /// 0 = any phone that answers AOAP; set both to pin one.
@@ -515,6 +518,7 @@ impl Default for AndroidAuto {
     fn default() -> Self {
         Self {
             resolution: 0,
+            max_resolution: 3,
             fps: 30,
             dpi: 120,
             vendor_id: 0,
@@ -709,6 +713,12 @@ impl Settings {
             "android-auto.resolution",
             &mut self.android_auto.resolution,
             0,
+            3,
+        );
+        clamp(
+            "android-auto.max-resolution",
+            &mut self.android_auto.max_resolution,
+            1,
             3,
         );
         clamp("android-auto.fps", &mut self.android_auto.fps, 30, 60);

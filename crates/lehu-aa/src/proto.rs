@@ -655,6 +655,9 @@ pub struct Offer {
     /// width and height. 0, the setting's auto, until `fit` has chosen
     /// one for the panel (`auto_tier`).
     pub resolution: u32,
+    /// The largest tier the board's video memory carries
+    /// (`android-auto.max-resolution`): auto and a chosen tier stop at it.
+    pub max_resolution: u32,
     /// One video configuration each, in this order; the phone picks one.
     pub codecs: [Option<Codec>; 2],
     pub fps: u32,
@@ -785,12 +788,11 @@ impl Offer {
     }
 
     fn resolution_type(&self) -> i32 {
-        match self.resolution {
-            3 => 3,
-            2 => 2,
-            1 => 1,
-            _ => auto_tier(self.panel) as i32,
-        }
+        let tier = match self.resolution {
+            tier @ 1..=3 => tier,
+            _ => auto_tier(self.panel),
+        };
+        tier.min(self.max_resolution.clamp(1, 3)) as i32
     }
 
     /// The codecs offered, in order.
@@ -825,10 +827,10 @@ impl Offer {
         self.codecs = [list.first().copied(), list.get(1).copied()];
     }
 
-    /// The largest resolution tier `fit` leaves standing on this system:
-    /// what the screens offer.
-    pub fn largest_tier(caps: &Caps, wanted: VideoCodec) -> u32 {
-        lowered(caps, &decodable(caps, wanted), 3)
+    /// The largest resolution tier `fit` leaves standing on this system
+    /// for a board held to `max_resolution`: what the screens offer.
+    pub fn largest_tier(caps: &Caps, wanted: VideoCodec, max_resolution: u32) -> u32 {
+        lowered(caps, &decodable(caps, wanted), max_resolution.clamp(1, 3))
     }
 }
 
@@ -1145,6 +1147,45 @@ mod tests {
     }
 
     #[test]
+    fn the_boards_largest_resolution_holds_auto_and_a_chosen_one() {
+        let f1c = decoders(&[(lehu_video::Format::H264, Some((1920, 1088)))]);
+        let held = |resolution, max_resolution, panel| Offer {
+            max_resolution,
+            ..on_panel(resolution, panel)
+        };
+        // Auto on 1600x600 is 1080p; a board held to 720p gets 720p and
+        // its margins, before and after `fit`.
+        let mut o = held(0, 2, (1600, 600));
+        assert_eq!((o.size(), o.margins()), ((1280, 720), (0, 240)));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (2, (0, 120, 1280, 480)));
+        let sdr = service_discovery_response(&o);
+        assert_eq!(video(&sdr).video_configs[0].codec_resolution, Some(2));
+        // A chosen size above it is applied as the largest.
+        let mut o = held(3, 2, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 2);
+        let mut o = held(3, 1, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (1, (0, 90, 800, 300)));
+        // One below it is left alone, and so is auto when it is lower.
+        let mut o = held(1, 2, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        let mut o = held(0, 2, (800, 480));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        // The decoder's limit still lowers what the board allows.
+        let small = decoders(&[(lehu_video::Format::H264, Some((800, 480)))]);
+        let mut o = held(0, 2, (1600, 600));
+        o.fit(&small, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        // Out of range reads as the nearest.
+        assert_eq!(held(3, 0, (1600, 600)).size(), (800, 480));
+        assert_eq!(held(3, 9, (1600, 600)).size(), (1920, 1080));
+    }
+
+    #[test]
     fn a_panel_near_the_pictures_shape_is_offered_what_it_always_was() {
         for tier in 1..=3 {
             let plain = Offer {
@@ -1176,6 +1217,7 @@ mod tests {
         Offer {
             panel: None,
             wide_touch: WideTouch::Content,
+            max_resolution: 3,
             resolution: 1,
             codecs: [Some(Codec::H264), None],
             fps: 30,
@@ -1302,9 +1344,13 @@ mod tests {
         o.fit(&f1c, VideoCodec::Auto);
         assert_eq!(o.resolution, 1);
         // What the screens offer: the largest tier left standing.
-        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto), 3);
-        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto), 2);
-        assert_eq!(Offer::largest_tier(&Caps::none(), VideoCodec::Auto), 3);
+        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto, 3), 3);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 3), 2);
+        assert_eq!(Offer::largest_tier(&Caps::none(), VideoCodec::Auto, 3), 3);
+        // A board held lower offers no more, and the decoder still counts.
+        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto, 2), 2);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 1), 1);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 3), 2);
 
         // HEVC only (a Pi 5): H.265 offered first, H.264 kept last.
         let pi5 = decoders(&[(Format::Hevc, Some((4096, 4096)))]);
