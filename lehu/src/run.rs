@@ -162,18 +162,18 @@ pub enum Exit {
 /// Which arithmetic the image's audio libraries were built for, which is
 /// not this program's to choose: libopus is fixed point or float as it was
 /// configured, and a float one on a CPU without a float unit is slow.
-fn log_audio_libraries(features: Features) {
+fn log_audio_libraries(float_unit: bool) {
     let opus = lehu_audio::opus_version();
     if opus.is_empty() {
         return;
     }
     let fixed = lehu_audio::opus_is_fixed(&opus);
     let build = if fixed { "fixed point" } else { "float" };
-    if fixed || features.fpu {
+    if fixed || float_unit {
         log::info!("opus: {opus}, a {build} build");
     } else {
         log::warn!(
-            "opus: {opus}, a {build} build on a CPU without a float unit: \
+            "opus: {opus}, a {build} build where floats are computed in software: \
              the image should build it with --enable-fixed-point"
         );
     }
@@ -196,7 +196,7 @@ pub fn run(loaded: Loaded, features: Features, paths: Paths) -> Exit {
     );
     log::info!("paths: {paths}");
     log::info!("kernel crypto: {}", lehu_core::kcrypto::probe());
-    log_audio_libraries(features);
+    log_audio_libraries(features.fpu && !lehu_core::cpu::Build::this().soft_float);
     match user.create_if_missing() {
         Ok(true) => log::info!("settings: made {}", user.path().display()),
         Ok(false) => log::info!("settings: {}", user.path().display()),

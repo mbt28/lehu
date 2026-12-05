@@ -70,6 +70,9 @@ faster path is the default wherever the CPU has what it needs. The plain
 paths are always in the binary: they are what a CPU without them runs,
 and two cargo features make a build take them whatever the CPU says,
 `no-fpu` and `no-hw-crypto` (`cargo build -p lehu --features no-fpu`).
+A soft-float build (ARMv5, as for the F1C200s) keeps the fixed-point
+decoders on a CPU with a float unit too: the image's libraries are of the
+same ABI, and their float code is software.
 
 | | With | Without, or built without |
 |---|---|---|

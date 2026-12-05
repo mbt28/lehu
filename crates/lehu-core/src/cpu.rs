@@ -23,6 +23,11 @@ pub struct Build {
     pub fpu: bool,
     /// False in a `no-hw-crypto` build.
     pub hw_crypto: bool,
+    /// The target computes floats in software (ARM without the hard-float
+    /// ABI). The image's libraries are of the same ABI, so their float
+    /// code is software too, whatever unit the CPU turns out to have: an
+    /// ARMv5 image on a Cortex-A7 keeps the fixed-point decoders.
+    pub soft_float: bool,
 }
 
 impl Build {
@@ -31,6 +36,7 @@ impl Build {
         Self {
             fpu: cfg!(not(feature = "no-fpu")),
             hw_crypto: cfg!(not(feature = "no-hw-crypto")),
+            soft_float: cfg!(all(target_arch = "arm", not(target_abi = "eabihf"))),
         }
     }
 }
@@ -44,6 +50,8 @@ pub enum Why {
     NotFound,
     /// The build was told to leave the faster path out.
     BuiltWithout,
+    /// The CPU has a float unit and the build's ABI does not use it.
+    SoftFloat,
 }
 
 /// The path each subsystem takes: chosen once at start, passed down.
@@ -76,7 +84,10 @@ impl Paths {
             (true, true) => (true, Why::Found),
             (false, true) => (false, Why::NotFound),
         };
-        let (float, float_why) = pick(features.fpu, build.fpu);
+        let (float, float_why) = match pick(features.fpu, build.fpu) {
+            (true, _) if build.soft_float => (false, Why::SoftFloat),
+            picked => picked,
+        };
         let (aes, aes_why) = pick(features.aes && features.pmull, build.hw_crypto);
         Self {
             float,
@@ -97,6 +108,9 @@ impl fmt::Display for Paths {
         let float = match (self.float, self.float_why) {
             (true, _) => "float (a float unit found)",
             (false, Why::BuiltWithout) => "fixed point (a no-fpu build)",
+            (false, Why::SoftFloat) => {
+                "fixed point (a float unit found, but a soft-float build and libraries)"
+            }
             (false, _) => "fixed point (no float unit)",
         };
         let aes = match (self.aes, self.aes_why) {
@@ -303,6 +317,7 @@ mod tests {
     const ALL: Build = Build {
         fpu: true,
         hw_crypto: true,
+        soft_float: false,
     };
 
     #[test]
@@ -329,6 +344,7 @@ mod tests {
         let no_fpu = Build {
             fpu: false,
             hw_crypto: true,
+            soft_float: false,
         };
         let p = Paths::choose(all, no_fpu);
         assert_eq!((p.float, p.float_why), (false, Why::BuiltWithout));
@@ -336,6 +352,7 @@ mod tests {
         let no_crypto = Build {
             fpu: true,
             hw_crypto: false,
+            soft_float: false,
         };
         let p = Paths::choose(all, no_crypto);
         assert!(p.float);
@@ -343,6 +360,7 @@ mod tests {
         let neither = Build {
             fpu: false,
             hw_crypto: false,
+            soft_float: false,
         };
         for cpu in [all, cpu(false, false, false)] {
             let p = Paths::choose(cpu, neither);
@@ -353,10 +371,36 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_float_build_keeps_fixed_point_on_a_cpu_with_a_float_unit() {
+        let soft = Build {
+            soft_float: true,
+            ..ALL
+        };
+        let p = Paths::choose(cpu(true, true, true), soft);
+        assert_eq!((p.float, p.float_why), (false, Why::SoftFloat));
+        assert!(
+            p.aes,
+            "the instructions are libssl's to find, whatever the ABI"
+        );
+        assert!(p.to_string().contains("soft-float build"), "{p}");
+        // Without a float unit it is the CPU that says no, and a no-fpu
+        // build the build.
+        let p = Paths::choose(cpu(false, false, false), soft);
+        assert_eq!(p, Paths::PLAIN);
+        let no_fpu = Build { fpu: false, ..soft };
+        let p = Paths::choose(cpu(true, false, false), no_fpu);
+        assert_eq!((p.float, p.float_why), (false, Why::BuiltWithout));
+    }
+
+    #[test]
     fn this_build_follows_its_cargo_features_and_says_so() {
         let b = Build::this();
         assert_eq!(b.fpu, cfg!(not(feature = "no-fpu")));
         assert_eq!(b.hw_crypto, cfg!(not(feature = "no-hw-crypto")));
+        assert_eq!(
+            b.soft_float,
+            cfg!(target_arch = "arm") && cfg!(not(target_abi = "eabihf"))
+        );
         let said = Paths::choose(cpu(true, true, true), b).to_string();
         assert_eq!(said.contains("no-fpu"), !b.fpu, "{said}");
         assert_eq!(said.contains("no-hw-crypto"), !b.hw_crypto, "{said}");
