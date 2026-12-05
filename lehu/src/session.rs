@@ -255,6 +255,31 @@ fn resolution_words(choice: u32, offer: &lehu_aa::proto::Offer) -> String {
 }
 
 /// Says what a panel of another shape gets of Android Auto's picture.
+/// The panel's physical size as the user sees it: `display.width-mm` and
+/// `height-mm` when the image names them, else what the display reports
+/// (0, 0 when it reports none).
+pub fn panel_mm(settings: &Settings, display: &Display) -> (u32, u32) {
+    match (settings.display.width_mm, settings.display.height_mm) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => display.size_mm(),
+    }
+}
+
+/// The density in force, and with auto what it came from.
+fn density_words(offer: &lehu_aa::proto::Offer) -> String {
+    let dpi = offer.density();
+    if offer.dpi > 0 {
+        return format!("density {dpi} dpi (android-auto.dpi)");
+    }
+    let (_, _, w, h) = offer.content();
+    match offer.panel_mm.filter(|&(w, h)| w > 0 && h > 0) {
+        Some((w_mm, h_mm)) => {
+            format!("density {dpi} dpi (auto: {w}x{h} on a panel of {w_mm}x{h_mm} mm)")
+        }
+        None => format!("density {dpi} dpi (auto: the display says no physical size)"),
+    }
+}
+
 fn log_android_picture(offer: &lehu_aa::proto::Offer) {
     let (mw, mh) = offer.margins();
     if (mw, mh) == (0, 0) {
@@ -290,7 +315,7 @@ impl Driver {
             let (w, h) = display
                 .as_ref()
                 .map_or((800, 480), |d| (d.width(), d.height()));
-            let (w_mm, h_mm) = display.as_ref().map_or((0, 0), |d| d.size_mm());
+            let (w_mm, h_mm) = display.as_ref().map_or((0, 0), |d| panel_mm(settings, d));
             let mut config = lehu_cp::Config::from_settings(
                 settings,
                 lehu_video::carplay_codec(decoders, settings.display.codec),
@@ -332,12 +357,15 @@ impl Driver {
         );
         // A panel of another shape than the picture's gets its middle.
         android.offer.panel = display.as_ref().map(|d| (d.width(), d.height()));
+        android.offer.panel_mm = display.as_ref().map(|d| panel_mm(settings, d));
         android.offer.fit(decoders, settings.display.codec);
         log::info!(
             "android auto: {}",
             resolution_words(settings.android_auto.resolution, &android.offer)
         );
         log_android_picture(&android.offer);
+        log::info!("android auto: {}", density_words(&android.offer));
+        log::info!("android auto: {}", density_words(&android.offer));
         if let Some(cp) = &carplay {
             let (w, h) = android.offer.size();
             let offered: Vec<&str> = android.offer.codecs().map(Codec::name).collect();
@@ -1310,7 +1338,25 @@ impl Driver {
             resolution_words(resolution, &offer)
         );
         log_android_picture(&offer);
+        if offer.dpi == 0 {
+            log::info!("android auto: {}", density_words(&offer));
+        }
         self.android_offer_changed("the resolution changed");
+    }
+
+    /// Android Auto's density (`android-auto.dpi`, 0 auto), live; applied
+    /// as the frame rate is.
+    pub fn set_android_dpi(&mut self, dpi: u32) {
+        let before = self.android.offer.density();
+        self.android.offer.dpi = dpi;
+        if self.android.offer.density() == before {
+            return;
+        }
+        log::info!(
+            "android auto: {} from now on",
+            density_words(&self.android.offer)
+        );
+        self.android_offer_changed("the density changed");
     }
 
     fn android_offer_changed(&mut self, why: &str) {

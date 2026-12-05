@@ -958,7 +958,10 @@ fn the_resolution_row_offers_what_the_decoder_takes() {
         (b.get_resolution_choice(), b.get_resolution_tiers()),
         (2, 2)
     );
-    assert_eq!(round(&mut osd), ["back", "night", "fps", "resolution"]);
+    assert_eq!(
+        round(&mut osd),
+        ["back", "night", "fps", "resolution", "dpi"]
+    );
     pick_press(&mut osd, 21);
     assert_eq!(pick(&osd), (21, 2));
     press(&mut osd, OsdKey::Next);
@@ -982,7 +985,49 @@ fn the_resolution_row_offers_what_the_decoder_takes() {
     host.android_tiers = 1;
     let mut osd = self::osd(host);
     goto(&mut osd, VIDEO);
-    assert_eq!(round(&mut osd), ["back", "night", "fps"]);
+    assert_eq!(round(&mut osd), ["back", "night", "fps", "dpi"]);
+}
+
+#[test]
+fn the_density_row_offers_auto_and_four_densities() {
+    let mut osd = osd(TestHost::new());
+    goto(&mut osd, VIDEO);
+    // Auto as shipped, and the row says what it comes to on this panel.
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_dpi_choice(), 0);
+    assert_eq!(b.get_dpi_detail().as_str(), "Auto: 134 dpi");
+    // A tap on 160 takes it.
+    b.invoke_pick_press(22);
+    b.invoke_pick_option(2);
+    tick(&mut osd);
+    assert_eq!(
+        osd.host().persisted("android-auto.dpi"),
+        Some(&toml::Value::Integer(160))
+    );
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_dpi_choice(), 2);
+    assert_eq!(b.get_dpi_detail().as_str(), "");
+    // By the knob: it starts on the one in force and stops at the ends.
+    pick_press(&mut osd, 22);
+    assert_eq!(pick(&osd), (22, 2));
+    for _ in 0..6 {
+        press(&mut osd, OsdKey::Next);
+    }
+    assert_eq!(pick(&osd), (22, 4));
+    for _ in 0..6 {
+        press(&mut osd, OsdKey::Prev);
+    }
+    assert_eq!(pick(&osd), (22, 0));
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.dpi"),
+        Some(&toml::Value::Integer(0))
+    );
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_dpi_choice(), 0);
+    // The nearest option for a density a file names between two.
+    assert_eq!(super::pick::dpi_index(135), 1);
+    assert_eq!(super::pick::dpi_index(185), 3);
+    assert_eq!(super::pick::dpi_index(400), 4);
 }
 
 #[test]
@@ -4401,7 +4446,10 @@ fn wide_settings_lists_its_sections_beside_the_one_shown() {
     press(&mut osd, OsdKey::Ok);
     assert_eq!(screen(&osd), AUDIO);
     goto(&mut osd, VIDEO);
-    assert_eq!(round(&mut osd), ["back", "night", "fps", "resolution"]);
+    assert_eq!(
+        round(&mut osd),
+        ["back", "night", "fps", "resolution", "dpi"]
+    );
     press(&mut osd, OsdKey::Back);
     assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "video".into()));
     // From one section to another, the knob starts on the back key and

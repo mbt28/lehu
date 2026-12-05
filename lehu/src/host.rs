@@ -176,6 +176,9 @@ pub struct AppHost {
     /// this panel, within it.
     android_tiers: u32,
     android_auto_tier: u32,
+    /// The panel in pixels and in millimetres, as the user sees it: what
+    /// the density's auto goes by.
+    android_panel: Option<((u32, u32), (u32, u32))>,
     audio: Arc<Audio>,
     bt: Option<Arc<lehu_bt::Manager>>,
     bt_view: BtView,
@@ -359,10 +362,17 @@ impl AppHost {
         let android_auto_tier =
             lehu_aa::proto::auto_tier(display.as_ref().map(|d| (d.width(), d.height())))
                 .min(android_tiers);
+        let android_panel = display.as_ref().map(|d| {
+            (
+                (d.width(), d.height()),
+                crate::session::panel_mm(&settings, d),
+            )
+        });
         let camera = display.map(Camera::new);
         Self {
             android_tiers,
             android_auto_tier,
+            android_panel,
             settings,
             user,
             image,
@@ -2145,6 +2155,17 @@ impl Host for AppHost {
 
     fn android_auto_tier(&self) -> u32 {
         self.android_auto_tier
+    }
+
+    fn android_auto_dpi(&self) -> u32 {
+        // As the session's offer has it: the resolution in force decides
+        // how many pixels cross the panel.
+        let mut offer = lehu_aa::Config::from_settings(&self.settings).offer;
+        offer.panel = self.android_panel.map(|(px, _)| px);
+        offer.panel_mm = self.android_panel.map(|(_, mm)| mm);
+        offer.dpi = 0;
+        offer.fit(lehu_video::caps(), self.settings.display.codec);
+        offer.density()
     }
 
     fn map_cursor_available(&self) -> bool {

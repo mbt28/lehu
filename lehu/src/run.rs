@@ -517,6 +517,7 @@ pub fn run(
             audio.set_devices(&s.audio);
             driver.set_android_fps(s.android_auto.fps);
             driver.set_android_resolution(s.android_auto.resolution);
+            driver.set_android_dpi(s.android_auto.dpi);
             if let Some(bt) = &bt {
                 bt.set_name(&s.bluetooth.name);
             }

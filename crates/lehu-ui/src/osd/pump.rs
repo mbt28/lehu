@@ -94,6 +94,29 @@ impl<H: Host> State<H> {
             };
             bridge.set_resolution_detail(SharedString::from(detail));
         }
+        let dpi = self.host.settings().android_auto.dpi;
+        let dpi = (
+            dpi,
+            if dpi == 0 {
+                self.host.android_auto_dpi()
+            } else {
+                dpi
+            },
+        );
+        if Some(dpi) != self.p_dpi {
+            self.p_dpi = Some(dpi);
+            bridge.set_dpi_choice(super::pick::dpi_index(dpi.0));
+            // Auto says what it comes to here; a density between the
+            // options is said too.
+            let detail = if dpi.0 == 0 {
+                compose(&mut self.scratch, format_args!("Auto: {} dpi", dpi.1))
+            } else if super::pick::DPIS.contains(&dpi.0) {
+                ""
+            } else {
+                compose(&mut self.scratch, format_args!("{} dpi", dpi.0))
+            };
+            bridge.set_dpi_detail(SharedString::from(detail));
+        }
         let map = &self.host.settings().map;
         let cursor = (
             self.host.map_cursor_available(),

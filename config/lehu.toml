@@ -10,6 +10,11 @@
 # The picture asked of the phone. Left out, the panel's own mode is used.
 # width = 800
 # height = 480
+# The panel's physical size in millimetres, as the user sees it, for a
+# display that reports none: the phones' densities go by it (CarPlay's
+# picture, and Android Auto's dpi = 0).
+# width-mm = 154
+# height-mm = 86
 fps = 60
 # auto: a DRM plane when LEHU can be the display's master, else headless.
 video-path = "auto"
@@ -84,7 +89,10 @@ resolution = 0
 # and Settings > Video offers none above it. 1, 2 or 3.
 max-resolution = 3
 fps = 30
-dpi = 120
+# The density the phone lays its screens out for: a larger number, larger
+# buttons and text. 0 = auto: the picture's pixels over the panel's
+# physical size, as the display reports it (120 when it reports none).
+dpi = 0
 # 0 = any phone that answers AOAP; set both to pin one.
 vendor-id = 0
 product-id = 0

@@ -149,6 +149,13 @@ pub struct Display {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// The panel's physical size in millimetres, as the user sees it, for
+    /// a display that reports none (or a wrong one): what the phones'
+    /// densities go by. The image's to set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<u32>,
     pub fps: u32,
     pub video_path: VideoPath,
     pub codec: VideoCodec,
@@ -213,6 +220,8 @@ pub struct AndroidAuto {
     /// chosen size stop at it. For the image, not on the screens.
     pub max_resolution: u32,
     pub fps: u32,
+    /// The density the phone lays its screens out for: larger, larger
+    /// screens. 0 = auto, from the panel's physical size and the picture.
     pub dpi: u32,
     /// 0 = any phone that answers AOAP; set both to pin one.
     pub vendor_id: u32,
@@ -513,6 +522,8 @@ impl Default for Display {
         Self {
             width: None,
             height: None,
+            width_mm: None,
+            height_mm: None,
             fps: 60,
             video_path: VideoPath::Auto,
             codec: VideoCodec::Auto,
@@ -539,7 +550,7 @@ impl Default for AndroidAuto {
             resolution: 0,
             max_resolution: 3,
             fps: 30,
-            dpi: 120,
+            dpi: 0,
             vendor_id: 0,
             product_id: 0,
             accessory_timeout_ms: 5000,
@@ -741,6 +752,7 @@ impl Settings {
             3,
         );
         clamp("android-auto.fps", &mut self.android_auto.fps, 30, 60);
+        clamp("android-auto.dpi", &mut self.android_auto.dpi, 0, 640);
         clamp("display.fps", &mut self.display.fps, 24, 60);
         clamp("camera.input", &mut self.camera.input, 0, 3);
         clamp("update.port", &mut self.update.port, 1, 65535);
@@ -802,6 +814,8 @@ impl Settings {
         let mut all = Settings::default();
         all.display.width = Some(0);
         all.display.height = Some(0);
+        all.display.width_mm = Some(0);
+        all.display.height_mm = Some(0);
         all.audio.volume = Some(0);
         all.android_auto.force_chacha20 = Some(true);
         all.map.home = Some(MapPlace::default());

@@ -159,6 +159,13 @@ shape is more than a tenth off the picture's, gets the panel's shape
 panels get the whole picture stretched. Touches are sent in that part's
 own pixels, and the touchscreen is announced that size.
 
+The density sent with it, `android-auto.dpi`, decides how large the phone
+draws: 0 (as shipped, Auto in Settings > Video) is the shown part's pixels
+over the panel's physical size along the diagonal, so buttons and text
+keep their designed size at any resolution. The size is what the display
+reports, or `display.width-mm` and `height-mm` where the image names it;
+with neither, 120 is sent, as it always was.
+
 ## Screens
 
 The screens are [Slint](https://slint.dev), rendered in software into an

@@ -603,6 +603,10 @@ pub trait Host {
     fn android_auto_tier(&self) -> u32 {
         1
     }
+    /// The density Auto means on this panel at the resolution in force.
+    fn android_auto_dpi(&self) -> u32 {
+        120
+    }
     /// The display has a hardware cursor for the map's position arrow:
     /// Settings > Map offers it.
     fn map_cursor_available(&self) -> bool {

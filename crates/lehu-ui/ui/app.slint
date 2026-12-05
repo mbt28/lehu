@@ -79,7 +79,7 @@ export global Bridge {
     // device-pick says which; on Audio 7-10 the streams' levels -- music,
     // navigation, alerts, calls -- and 11 Output; on Access point 12 Band,
     // 13 Width, 14 Channel, 15 Country; 16 Frame rate; on Map 17 Region, 18
-    // Voice, 19 Cursor size, 20 While turning; on Video 21 Resolution) and
+    // Voice, 19 Cursor size, 20 While turning; on Video 21 Resolution, 22 Density) and
     // the option shown as taken.
     in property <int> pick;
     in property <int> pick-choice;
@@ -92,6 +92,8 @@ export global Bridge {
     in property <int> resolution-choice;      // 0 Auto, 1 480p, 2 720p, 3 1080p
     in property <int> resolution-tiers: 3;    // how many of the sizes the decoder takes
     in property <string> resolution-detail;   // with Auto: "Auto: 1080p"
+    in property <int> dpi-choice;             // 0 Auto, 1 120, 2 160, 3 200, 4 240
+    in property <string> dpi-detail;          // with Auto: "Auto: 134 dpi"
     in property <string> volume-label;        // "60%" / "Muted"
     in property <int> volume-level;           // 0..100
     in property <bool> volume-muted;
@@ -2706,6 +2708,26 @@ component ScreenVideo inherits ListPage {
         picked(i) => {
             if (Bridge.pick != 21) {
                 Bridge.pick-press(21);
+            }
+            Bridge.pick-option(i);
+        }
+    }
+    // How large the phone draws: more dots per inch, larger buttons and
+    // text. Auto goes by the panel's physical size.
+    SegmentRow {
+        ring-key: "dpi";
+        icon: "video";
+        label: "Density";
+        detail: Bridge.dpi-detail;
+        options: ["Auto", "120", "160", "200", "240"];
+        seg-w: 68px;
+        current: Bridge.dpi-choice;
+        choosing: Bridge.pick == 22;
+        choice: Bridge.pick-choice;
+        clicked => { Bridge.pick-press(22); }
+        picked(i) => {
+            if (Bridge.pick != 22) {
+                Bridge.pick-press(22);
             }
             Bridge.pick-option(i);
         }

@@ -94,6 +94,7 @@ impl Config {
                 max_unacked: s.android_auto.max_unacked,
                 // The driver knows the panel.
                 panel: None,
+                panel_mm: None,
             },
             suites: match s.android_auto.cipher() {
                 // The kernel's part needs the program's say (`ready`).

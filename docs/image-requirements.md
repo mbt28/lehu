@@ -44,6 +44,14 @@ packaging in [packaging/](../packaging) sets all of this up.
   drawn turned for a sprite or cursor plane where there is one; without,
   the marker is drawn into the map and there is no mouse pointer. A
   plane for the screens that takes only YUV is not turned.
+- The panel's physical size, which the phones' densities go by: the
+  display should report it (`width-mm` and `height-mm` on the panel's
+  device-tree node, or the panel driver's mode). Where it reports none,
+  set `width-mm` and `height-mm` under `[display]` in
+  `/etc/lehu/lehu.toml`, as the user sees the panel (181 and 68 for a
+  panel of 68 × 181 mm used on its side). With neither, Android Auto is
+  sent 120 dpi and CarPlay a size made up from the pixels. The log's
+  "android auto: density" line says what was used.
 
 ## Libraries and services
 

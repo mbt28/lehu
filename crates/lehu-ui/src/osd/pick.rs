@@ -44,6 +44,8 @@ pub(super) enum Pick {
     Fps,
     /// The phone's resolution (Video): Auto, 480p, 720p, 1080p.
     Resolution,
+    /// The density the phone draws for (Video): Auto and `DPIS`.
+    Dpi,
     /// The map's region (Settings > Map).
     Region,
     /// The spoken prompts' voice (Settings > Map).
@@ -73,6 +75,7 @@ impl Pick {
             19 => Pick::CursorSize,
             20 => Pick::Turning,
             21 => Pick::Resolution,
+            22 => Pick::Dpi,
             _ => Pick::None,
         }
     }
@@ -97,6 +100,7 @@ impl Pick {
             Pick::CursorSize => 19,
             Pick::Turning => 20,
             Pick::Resolution => 21,
+            Pick::Dpi => 22,
         }
     }
 
@@ -139,6 +143,21 @@ pub(super) fn night_label(mode: NightMode) -> &'static str {
 }
 
 /// The Night row's options, in order.
+/// The densities the Video screen offers after Auto.
+pub(super) const DPIS: [u32; 4] = [120, 160, 200, 240];
+
+/// The Density row's option for a setting: Auto for 0, else the nearest
+/// offered (a file may name any).
+pub(super) fn dpi_index(dpi: u32) -> i32 {
+    if dpi == 0 {
+        return 0;
+    }
+    let nearest = (0..DPIS.len())
+        .min_by_key(|&i| DPIS[i].abs_diff(dpi))
+        .unwrap_or(0);
+    nearest as i32 + 1
+}
+
 pub(super) fn night_index(mode: NightMode) -> i32 {
     match mode {
         NightMode::Day => 0,
@@ -222,7 +241,7 @@ impl<H: Host> State<H> {
             Pick::Device => DEVICES,
             Pick::Volume | Pick::Buffer | Pick::Level(_) | Pick::Output => AUDIO,
             Pick::Band | Pick::Width | Pick::Channel | Pick::Country => ACCESS_POINT,
-            Pick::Night | Pick::Fps | Pick::Resolution => VIDEO,
+            Pick::Night | Pick::Fps | Pick::Resolution | Pick::Dpi => VIDEO,
             Pick::Power => SYSTEM,
             Pick::Region | Pick::Voice | Pick::CursorSize | Pick::Turning => MAP_SETTINGS,
             _ => SETTINGS,
@@ -242,6 +261,7 @@ impl<H: Host> State<H> {
             Pick::Device => self.device_options(),
             Pick::Band | Pick::Fps => 2,
             Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32 + 1,
+            Pick::Dpi => DPIS.len() as i32 + 1,
             Pick::Width => self.ap_widths().len() as i32,
             _ if self.pick.listed() => self.pick_list.len() as i32,
             _ => 3,
@@ -279,6 +299,7 @@ impl<H: Host> State<H> {
                 Pick::Night => Some(night_index(night)),
                 Pick::Fps => Some(i32::from(self.host.settings().android_auto.fps >= 60)),
                 Pick::Resolution => Some(self.resolution_index()),
+                Pick::Dpi => Some(dpi_index(self.host.settings().android_auto.dpi)),
                 Pick::CursorSize => Some(cursor_size_index(self.host.settings().map.cursor_size)),
                 Pick::Turning => Some(turning_index(self.host.settings().map.turning)),
                 Pick::Power => Some(2), // Cancel: nothing goes down by accident
@@ -328,6 +349,18 @@ impl<H: Host> State<H> {
                     let want = i64::from(taken.clamp(0, 3));
                     if i64::from(self.host.settings().android_auto.resolution) != want {
                         self.persist("android-auto.resolution", Value::Integer(want));
+                    }
+                }
+                Pick::Dpi => {
+                    let dpi = self.host.settings().android_auto.dpi;
+                    // The option in force stands, so a density a file
+                    // names between two of them is not rounded by a tap.
+                    if taken != dpi_index(dpi) {
+                        let want = match taken {
+                            1..=4 => DPIS[taken as usize - 1],
+                            _ => 0,
+                        };
+                        self.persist("android-auto.dpi", Value::Integer(i64::from(want)));
                     }
                 }
                 Pick::CursorSize => {

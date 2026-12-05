@@ -67,6 +67,7 @@ pub struct TestHost {
     pub android_tiers: u32,
     /// The resolution Auto means on the panel.
     pub android_auto_tier: u32,
+    pub android_auto_dpi: u32,
     pub user: UserFile,
     pub calls: Vec<Call>,
 
@@ -180,6 +181,7 @@ impl TestHost {
             settings: loaded.settings,
             android_tiers: 3,
             android_auto_tier: 1,
+            android_auto_dpi: 134,
             user: loaded.user,
             calls: Vec::new(),
             status: String::new(),
@@ -506,6 +508,10 @@ impl Host for TestHost {
 
     fn android_auto_tier(&self) -> u32 {
         self.android_auto_tier
+    }
+
+    fn android_auto_dpi(&self) -> u32 {
+        self.android_auto_dpi
     }
 
     fn mouse_available(&self) -> bool {
