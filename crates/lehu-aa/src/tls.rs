@@ -210,25 +210,24 @@ impl Tls {
 
     /// Ciphertext in, plaintext appended to `out`, which grows by the
     /// record size at most once per record and keeps its capacity.
+    ///
+    /// libssl writes into the vector's spare room, which is not filled
+    /// first: zeroing a record's worth before every read, twice a call,
+    /// cost more than the cipher did on a small record (the size-tuned
+    /// build fills byte by byte).
     pub fn decrypt(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         self.stream.get_mut().feed(input);
         loop {
             let start = out.len();
-            out.resize(start + RECORD, 0);
-            match self.stream.ssl_read(&mut out[start..]) {
-                Ok(0) => {
-                    out.truncate(start);
-                    return Err(Error("the phone closed the TLS session".into()));
-                }
-                Ok(n) => out.truncate(start + n),
-                Err(e) if e.code() == ErrorCode::WANT_READ => {
-                    out.truncate(start);
-                    return Ok(());
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    return Err(Error(format!("decrypt: {e}")));
-                }
+            out.reserve(RECORD);
+            let room = &mut out.spare_capacity_mut()[..RECORD];
+            match self.stream.ssl_read_uninit(room) {
+                Ok(0) => return Err(Error("the phone closed the TLS session".into())),
+                // SAFETY: libssl wrote n bytes, n <= RECORD, at `start`,
+                // within the capacity reserved above.
+                Ok(n) => unsafe { out.set_len(start + n.min(RECORD)) },
+                Err(e) if e.code() == ErrorCode::WANT_READ => return Ok(()),
+                Err(e) => return Err(Error(format!("decrypt: {e}"))),
             }
         }
     }
