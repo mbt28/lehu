@@ -2656,15 +2656,15 @@ mod tests {
             Some(lehu_video::Content {
                 picture: (1920, 1080),
                 rect: lehu_drm::Crop {
-                    x: 0,
-                    y: 180,
-                    width: 1920,
-                    height: 720,
+                    x: 160,
+                    y: 240,
+                    width: 1600,
+                    height: 600,
                 },
             })
         );
-        // A panel of the picture's shape: all of it, as before.
-        d.android.offer.panel = Some((1280, 720));
+        // A panel of the picture's own size: all of it, as before.
+        d.android.offer.panel = Some((1920, 1080));
         assert_eq!(d.android_content(), None);
         // CarPlay draws for the panel itself.
         let (mut d, _, _) = driver();
