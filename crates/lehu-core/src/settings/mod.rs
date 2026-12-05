@@ -59,6 +59,21 @@ pub enum NightMode {
     Auto,
 }
 
+/// TEMPORARY, to be removed once a phone has answered on the device: how
+/// touches are sent while the Android Auto picture has margins (a panel
+/// much wider or taller than the picture, see `android-auto.wide-touch`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WideTouch {
+    /// In the content area's own pixels, from its top left; the
+    /// touchscreen is announced that size.
+    #[default]
+    Content,
+    /// In the whole picture's pixels, the content area's offset added; the
+    /// touchscreen is announced the picture's size.
+    Frame,
+}
+
 /// What Map > Go to's routes are the best of.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -196,6 +211,10 @@ pub struct AndroidAuto {
     /// Offer only ChaCha20-Poly1305 for the TLS session: far cheaper than
     /// AES-GCM on a CPU without AES instructions.
     pub force_chacha20: bool,
+    /// TEMPORARY, to be removed once a phone has answered on the device:
+    /// which coordinates a touch is sent in while the picture has margins.
+    /// The protocol does not say; `content` is the likelier.
+    pub wide_touch: WideTouch,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -502,6 +521,7 @@ impl Default for AndroidAuto {
             accessory_timeout_ms: 5000,
             max_unacked: 16,
             force_chacha20: true,
+            wide_touch: WideTouch::Content,
         }
     }
 }

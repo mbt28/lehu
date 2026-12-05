@@ -234,6 +234,20 @@ pub struct Driver {
     held_for_update: bool,
 }
 
+/// Says what a panel of another shape gets of Android Auto's picture.
+fn log_android_picture(offer: &lehu_aa::proto::Offer) {
+    let (mw, mh) = offer.margins();
+    if (mw, mh) == (0, 0) {
+        return;
+    }
+    let (w, h) = offer.size();
+    let (x, y, cw, ch) = offer.content();
+    log::info!(
+        "android auto: the panel's shape is not {w}x{h}'s: margins {mw}x{mh}, {cw}x{ch} at {x},{y} shown, touch as {:?}",
+        offer.wide_touch
+    );
+}
+
 // `ports`, `adopt`, `kind`, `phase` and `front` are the protocol starts'
 // side, which phases 4 and 5 bring; until then only the tests call them.
 #[allow(dead_code)]
@@ -271,7 +285,10 @@ impl Driver {
         };
         let wifi = Some(settings.wifi.clone());
         let mut android = lehu_aa::Config::from_settings(settings);
+        // A panel of another shape than the picture's gets its middle.
+        android.offer.panel = display.as_ref().map(|d| (d.width(), d.height()));
         android.offer.fit(decoders, settings.display.codec);
+        log_android_picture(&android.offer);
         if let Some(cp) = &carplay {
             let (w, h) = android.offer.size();
             let offered: Vec<&str> = android.offer.codecs().map(Codec::name).collect();
@@ -1189,6 +1206,25 @@ impl Driver {
         self.idle_since = Some(now);
     }
 
+    /// The part of Android Auto's picture to show: its content area, where
+    /// the panel's shape gave the phone margins.
+    fn android_content(&self) -> Option<lehu_video::Content> {
+        let offer = &self.android.offer;
+        if self.kind() != Some(Kind::AndroidAuto) || offer.margins() == (0, 0) {
+            return None;
+        }
+        let (x, y, width, height) = offer.content();
+        Some(lehu_video::Content {
+            picture: offer.size(),
+            rect: lehu_drm::Crop {
+                x,
+                y,
+                width,
+                height,
+            },
+        })
+    }
+
     /// Android Auto's frame rate, live. The phone takes it when a session
     /// starts, so a running Android Auto session starts again on it (over
     /// its cable, or woken over Bluetooth, as Connect does); the listeners
@@ -1214,6 +1250,7 @@ impl Driver {
         self.android.offer = offer;
         let (w, h) = offer.size();
         log::info!("android auto: {w}x{h} from now on");
+        log_android_picture(&offer);
         self.android_offer_changed("the resolution changed");
     }
 
@@ -1706,6 +1743,7 @@ impl Driver {
             keyframe,
             recycle: Some(Arc::clone(&self.ports.recycle)),
             held: self.held,
+            content: self.android_content(),
         };
         match Decoder::start(codec, display, Arc::clone(&self.ports.video), options) {
             Ok(d) => {
@@ -2485,6 +2523,39 @@ mod tests {
         let restarted = usize::from(want != old);
         assert_eq!(stops.load(Ordering::SeqCst), restarted);
         assert_eq!(d.active(), want == old);
+    }
+
+    #[test]
+    fn a_wide_panel_shows_android_autos_content_area_only() {
+        let mut d = test_driver();
+        d.android.offer.resolution = 3;
+        d.android.offer.panel = Some((1600, 600));
+        // No session: nothing to crop.
+        assert_eq!(d.android_content(), None);
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut fake = Fake::new(&cmds, &stops);
+        fake.kind = Kind::AndroidAuto;
+        d.adopt(Box::new(fake));
+        assert_eq!(
+            d.android_content(),
+            Some(lehu_video::Content {
+                picture: (1920, 1080),
+                rect: lehu_drm::Crop {
+                    x: 0,
+                    y: 180,
+                    width: 1920,
+                    height: 720,
+                },
+            })
+        );
+        // A panel of the picture's shape: all of it, as before.
+        d.android.offer.panel = Some((1280, 720));
+        assert_eq!(d.android_content(), None);
+        // CarPlay draws for the panel itself.
+        let (mut d, _, _) = driver();
+        d.android.offer.panel = Some((1600, 600));
+        assert_eq!(d.android_content(), None);
     }
 
     #[test]

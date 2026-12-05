@@ -140,6 +140,8 @@ fn proto_seeds() -> Vec<Vec<u8>> {
         dpi: 120,
         left_hand_drive: true,
         max_unacked: 4,
+        panel: None,
+        wide_touch: Default::default(),
     };
     vec![
         proto::ServiceDiscoveryRequest {

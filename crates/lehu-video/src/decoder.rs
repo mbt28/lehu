@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use lehu_core::clock;
 use lehu_core::queue::Queue;
-use lehu_drm::{Display, Frame};
+use lehu_core::rotate::Rotate;
+use lehu_drm::{Crop, Display, Frame};
 
 use crate::annexb;
 use crate::ffi::{Raw, Slots};
@@ -91,6 +92,53 @@ pub struct Options {
     /// The shown pictures kept from the decoder, 2 or 3
     /// (`decode.held-pictures`).
     pub held: usize,
+    /// Show only this part of each picture (Android Auto's content area
+    /// on a panel of another shape); None: all of it.
+    pub content: Option<Content>,
+}
+
+/// A part of the pictures of a stream, as the phone sends them (upright).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Content {
+    /// The pictures' size: one of another size is shown whole.
+    pub picture: (u32, u32),
+    /// The part to show, within `picture`.
+    pub rect: Crop,
+}
+
+impl Content {
+    /// The part's place in a decoded frame's buffer. The decoder hands the
+    /// picture upright, or, for screens turned on the panel, turned with
+    /// them (`rotate`, as cedrus turns it): then the frame's visible part
+    /// is the picture's size with its sides swapped, and the part lies
+    /// turned inside it. A frame that is neither is left as it is.
+    pub fn crop(&self, frame: &Frame, rotate: Rotate) -> Crop {
+        let v = frame.visible();
+        let (w, h) = self.picture;
+        let r = self.rect;
+        if r.x.saturating_add(r.width) > w || r.y.saturating_add(r.height) > h {
+            return v;
+        }
+        let (x, y, width, height) = if (v.width, v.height) == (w, h) {
+            (r.x, r.y, r.width, r.height)
+        } else if (v.width, v.height) == (h, w) {
+            match rotate {
+                // A quarter clockwise: the picture's top is the right edge.
+                Rotate::Right => (h - (r.y + r.height), r.x, r.height, r.width),
+                // A quarter the other way: its top is the left edge.
+                Rotate::Left => (r.y, w - (r.x + r.width), r.height, r.width),
+                Rotate::None => return v,
+            }
+        } else {
+            return v;
+        };
+        Crop {
+            x: v.x + x,
+            y: v.y + y,
+            width,
+            height,
+        }
+    }
 }
 
 /// Counts since `start`.
@@ -176,6 +224,7 @@ impl Decoder {
             hevc: codec.is_hevc(),
             keyframe: options.keyframe,
             recycle: options.recycle,
+            content: options.content,
             // Counted from here, so frames dropped before the first pop
             // (the queue fills while the decoder opens) also resync.
             seen_drops: shared.input.drops(),
@@ -273,6 +322,7 @@ struct Worker {
     hevc: bool,
     keyframe: Option<KeyframeRequest>,
     recycle: Option<Arc<Queue<AccessUnit>>>,
+    content: Option<Content>,
     seen_drops: u32,
     /// Parameter sets waiting to go in front of the next picture, then that
     /// picture behind them: one access unit, as the stream would carry it.
@@ -450,13 +500,18 @@ impl Worker {
         let shared = Arc::clone(&self.shared);
         let started = Instant::now();
         let mut window = self.reporter.window;
+        let content = self.content;
         let mut on_picture = |frame: &Frame, slots: &mut dyn Slots| {
             let us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
             window.decoded(us);
             shared.decoded.fetch_add(1, Ordering::Relaxed);
+            let mut frame = *frame;
+            if let Some(c) = &content {
+                frame.crop = c.crop(&frame, shared.display.rotation());
+            }
             shared
                 .presenter()
-                .present(*frame, &*shared.display, slots, &shared.counts);
+                .present(frame, &*shared.display, slots, &shared.counts);
         };
         let result = self.raw.push(data, &mut on_picture);
         self.reporter.window = window;
@@ -518,6 +573,67 @@ impl Slots for Releaser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(width: u32, height: u32, crop: Crop) -> Frame {
+        Frame {
+            fourcc: 0,
+            width,
+            height,
+            planes: [lehu_drm::Plane::default(); lehu_drm::MAX_PLANES],
+            plane_count: 1,
+            modifier: 0,
+            crop,
+        }
+    }
+
+    #[test]
+    fn the_content_area_is_found_in_an_upright_and_a_turned_picture() {
+        let rect = |x, y, width, height| Crop {
+            x,
+            y,
+            width,
+            height,
+        };
+        // 1080p, its middle 720 rows: 1920x720 from row 180.
+        let wide = Content {
+            picture: (1920, 1080),
+            rect: rect(0, 180, 1920, 720),
+        };
+        let upright = frame(1920, 1080, Crop::default());
+        for rotate in [Rotate::None, Rotate::Right, Rotate::Left] {
+            assert_eq!(wide.crop(&upright, rotate), rect(0, 180, 1920, 720));
+        }
+        // Turned by the decoder: a 1088x1920 buffer, the eight coded rows
+        // on its left, the picture's top on the right.
+        let turned = frame(1088, 1920, rect(8, 0, 1080, 1920));
+        assert_eq!(wide.crop(&turned, Rotate::Right), rect(188, 0, 720, 1920));
+        // A part off the centre says which way it is turned.
+        let part = Content {
+            picture: (1920, 1080),
+            rect: rect(100, 180, 1700, 600),
+        };
+        assert_eq!(part.crop(&turned, Rotate::Right), rect(308, 100, 600, 1700));
+        assert_eq!(part.crop(&turned, Rotate::Left), rect(188, 120, 600, 1700));
+        // 720p and 480p turned, no padding.
+        let c = Content {
+            picture: (1280, 720),
+            rect: rect(0, 120, 1280, 480),
+        };
+        assert_eq!(
+            c.crop(&frame(720, 1280, rect(0, 0, 720, 1280)), Rotate::Right),
+            rect(120, 0, 480, 1280)
+        );
+        // Sides swapped with screens that are not turned, a picture of
+        // another size, a part beyond the picture: shown whole.
+        assert_eq!(wide.crop(&turned, Rotate::None), turned.visible());
+        let other = frame(1280, 720, Crop::default());
+        assert_eq!(wide.crop(&other, Rotate::Right), other.visible());
+        let beyond = Content {
+            picture: (1920, 1080),
+            rect: rect(0, 500, 1920, 720),
+        };
+        assert_eq!(beyond.crop(&upright, Rotate::None), upright.visible());
+    }
 
     #[test]
     fn errors_say_what_happened() {

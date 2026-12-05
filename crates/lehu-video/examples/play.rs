@@ -85,6 +85,7 @@ fn main() -> ExitCode {
             keyframe: Some(Box::new(|| log::info!("play: a keyframe was asked for"))),
             recycle: None,
             held,
+            content: None,
         },
     ) {
         Ok(d) => d,

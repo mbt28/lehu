@@ -87,6 +87,9 @@ impl Config {
                 dpi: s.android_auto.dpi,
                 left_hand_drive: s.display.left_hand_drive,
                 max_unacked: s.android_auto.max_unacked,
+                // The driver knows the panel.
+                panel: None,
+                wide_touch: s.android_auto.wide_touch,
             },
             force_chacha20: s.android_auto.force_chacha20,
             night: s.display.night_mode,
@@ -971,8 +974,8 @@ impl Machine {
                 if !self.input_open() {
                     return;
                 }
-                let (w, h) = self.config.offer.size();
-                if let Some(report) = touch_report(ts_ns, &contacts, count, w, h) {
+                let (x, y, w, h) = self.config.offer.touch_area();
+                if let Some(report) = touch_report(ts_ns, &contacts, count, (x, y), w, h) {
                     self.send_signal(CH_INPUT, MSG_INPUT_REPORT, &report);
                 }
             }
@@ -1235,13 +1238,15 @@ pub fn button_action(button: PhoneButton) -> Option<Action> {
 }
 
 /// One touch frame as the phone wants it: every contact scaled from the
-/// panel's `TOUCH_SCALE` units to the video's pixels, the slot as the
-/// pointer id, and one action for the whole report, which names the
-/// contact that changed. Fixed point: a multiply and a divide per axis.
+/// panel's `TOUCH_SCALE` units to `width` x `height` pixels of the video
+/// from `origin` (`Offer::touch_area`), the slot as the pointer id, and
+/// one action for the whole report, which names the contact that changed.
+/// Fixed point: a multiply and a divide per axis.
 pub fn touch_report(
     ts_ns: u64,
     contacts: &[Contact; MAX_SLOTS],
     count: u8,
+    origin: (u32, u32),
     width: u32,
     height: u32,
 ) -> Option<proto::InputReport> {
@@ -1255,8 +1260,8 @@ pub fn touch_report(
     let mut changed = None;
     for (i, c) in contacts[..n].iter().enumerate() {
         pointers.push(proto::Pointer {
-            x: scale(c.x, width),
-            y: scale(c.y, height),
+            x: origin.0 + scale(c.x, width),
+            y: origin.1 + scale(c.y, height),
             pointer_id: u32::from(c.slot),
         });
         if matches!(c.phase, Touch::Down | Touch::Up) {
@@ -2242,6 +2247,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn touch_on_a_wide_panel_goes_to_the_content_area() {
+        use lehu_core::settings::WideTouch;
+        // 1080p on a 1600x600 panel: 1920x720 shown, from row 180.
+        let mut offer = Config::from_settings(&Settings::default()).offer;
+        offer.resolution = 3;
+        offer.panel = Some((1600, 600));
+        let mut contacts = [Contact::default(); MAX_SLOTS];
+        contacts[0] = Contact {
+            slot: 0,
+            x: TOUCH_SCALE / 4,
+            y: TOUCH_SCALE / 2,
+            phase: Touch::Down,
+        };
+        let at = |offer: &Offer, contacts: &[Contact; MAX_SLOTS]| {
+            let (x, y, w, h) = offer.touch_area();
+            let t = touch_report(9, contacts, 1, (x, y), w, h)
+                .unwrap()
+                .touch_event
+                .unwrap();
+            (t.pointer_data[0].x, t.pointer_data[0].y)
+        };
+        // In the content's own pixels.
+        offer.wide_touch = WideTouch::Content;
+        assert_eq!(at(&offer, &contacts), (480, 360));
+        // In the whole picture's: the rows above the content added.
+        offer.wide_touch = WideTouch::Frame;
+        assert_eq!(at(&offer, &contacts), (480, 540));
+        // The panel's corners.
+        contacts[0].x = 0;
+        contacts[0].y = 0;
+        assert_eq!(at(&offer, &contacts), (0, 180));
+        contacts[0].x = TOUCH_SCALE;
+        contacts[0].y = TOUCH_SCALE;
+        assert_eq!(at(&offer, &contacts), (1920, 900));
+        offer.wide_touch = WideTouch::Content;
+        assert_eq!(at(&offer, &contacts), (1920, 720));
+        // A panel of the picture's shape: as it always was.
+        offer.panel = Some((1920, 1080));
+        for wide_touch in [WideTouch::Content, WideTouch::Frame] {
+            offer.wide_touch = wide_touch;
+            assert_eq!(at(&offer, &contacts), (1920, 1080));
+        }
+    }
+
+    #[test]
     fn touch_is_scaled_to_the_phones_pixels() {
         let mut contacts = [Contact::default(); MAX_SLOTS];
         contacts[0] = Contact {
@@ -2250,7 +2300,7 @@ pub(crate) mod tests {
             y: 5000,
             phase: Touch::Down,
         };
-        let r = touch_report(9, &contacts, 1, 800, 480).unwrap();
+        let r = touch_report(9, &contacts, 1, (0, 0), 800, 480).unwrap();
         let t = r.touch_event.unwrap();
         assert_eq!(r.timestamp, 9);
         assert_eq!(
@@ -2264,7 +2314,7 @@ pub(crate) mod tests {
         assert_eq!((t.action, t.action_index), (Some(TOUCH_DOWN), Some(0)));
         contacts[0].phase = Touch::Move;
         contacts[0].x = 2500;
-        let t = touch_report(9, &contacts, 1, 1920, 1080)
+        let t = touch_report(9, &contacts, 1, (0, 0), 1920, 1080)
             .unwrap()
             .touch_event
             .unwrap();
@@ -2277,7 +2327,7 @@ pub(crate) mod tests {
             y: 0,
             phase: Touch::Down,
         };
-        let t = touch_report(9, &contacts, 2, 800, 480)
+        let t = touch_report(9, &contacts, 2, (0, 0), 800, 480)
             .unwrap()
             .touch_event
             .unwrap();
@@ -2287,7 +2337,7 @@ pub(crate) mod tests {
         );
         assert_eq!(t.pointer_data[1].pointer_id, 3);
         contacts[1].phase = Touch::Up;
-        let t = touch_report(9, &contacts, 2, 800, 480)
+        let t = touch_report(9, &contacts, 2, (0, 0), 800, 480)
             .unwrap()
             .touch_event
             .unwrap();
@@ -2296,7 +2346,7 @@ pub(crate) mod tests {
             (Some(TOUCH_POINTER_UP), Some(1))
         );
         contacts[0].phase = Touch::Up;
-        let t = touch_report(9, &contacts, 1, 800, 480)
+        let t = touch_report(9, &contacts, 1, (0, 0), 800, 480)
             .unwrap()
             .touch_event
             .unwrap();
@@ -2308,12 +2358,12 @@ pub(crate) mod tests {
             y: u16::MAX,
             phase: Touch::Move,
         };
-        let t = touch_report(9, &contacts, 1, 800, 480)
+        let t = touch_report(9, &contacts, 1, (0, 0), 800, 480)
             .unwrap()
             .touch_event
             .unwrap();
         assert_eq!((t.pointer_data[0].x, t.pointer_data[0].y), (800, 480));
-        assert!(touch_report(9, &contacts, 0, 800, 480).is_none());
+        assert!(touch_report(9, &contacts, 0, (0, 0), 800, 480).is_none());
         assert!(touch_is_move_only(&Cmd::Touch { count: 1, contacts }));
         contacts[0].phase = Touch::Up;
         assert!(!touch_is_move_only(&Cmd::Touch { count: 1, contacts }));

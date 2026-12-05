@@ -14,7 +14,7 @@
 //! proto2 `required` fields are plain, `optional` are `Option`, and enums
 //! travel as `i32` with the values in `consts`.
 
-use lehu_core::settings::VideoCodec;
+use lehu_core::settings::{VideoCodec, WideTouch};
 use lehu_session::Codec;
 use lehu_video::Caps;
 use prost::Message;
@@ -660,6 +660,42 @@ pub struct Offer {
     pub dpi: u32,
     pub left_hand_drive: bool,
     pub max_unacked: u32,
+    /// The panel's size as the user sees it, when there is one. The tiers
+    /// are near 16:9; on a panel much wider or taller the phone is given
+    /// margins, draws into the middle of the picture, and only that part
+    /// is shown (`margins`, `content`).
+    pub panel: Option<(u32, u32)>,
+    /// TEMPORARY (`android-auto.wide-touch`), to be removed once a phone
+    /// has answered on the device: the touch coordinates with margins.
+    pub wide_touch: WideTouch,
+}
+
+/// The margins (width, height) that give a tier's picture the panel's
+/// shape: the phone draws into the tier's size less the margins, centred.
+/// A panel wider than the tier loses height, a taller one width. None for
+/// a panel within a tenth of the tier's shape (16:9 on 800x480 is 7 % off
+/// and is stretched, as it always was). Multiples of four, so the content
+/// starts on an even row and column of the picture.
+fn margins_for(tier: u32, panel: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((pw, ph)) = panel.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (0, 0);
+    };
+    let (tw, th) = tier_size(tier);
+    let (pw, ph, tw, th) = (u64::from(pw), u64::from(ph), u64::from(tw), u64::from(th));
+    // The shapes, cross-multiplied: pw / ph against tw / th.
+    let (panel_shape, tier_shape) = (pw * th, tw * ph);
+    // `side` less the content's share of it, never more than three quarters.
+    let margin = |side: u64, content: u64| {
+        let m = (side.saturating_sub(content) + 2) / 4 * 4;
+        m.min(side * 3 / 4 / 4 * 4) as u32
+    };
+    if panel_shape * 10 > tier_shape * 11 {
+        (0, margin(th, (tw * ph + pw / 2) / pw))
+    } else if tier_shape * 10 > panel_shape * 11 {
+        (margin(tw, (th * pw + ph / 2) / ph), 0)
+    } else {
+        (0, 0)
+    }
 }
 
 /// The pixel size of a resolution tier.
@@ -689,10 +725,46 @@ pub fn codec_of(codec_type: i32) -> Option<Codec> {
 }
 
 impl Offer {
-    /// The pixel size behind the resolution setting, which is also the
-    /// touch coordinate space.
+    /// The pixel size behind the resolution setting: the picture the
+    /// phone sends.
     pub fn size(&self) -> (u32, u32) {
         tier_size(self.resolution)
+    }
+
+    /// The width and height margins sent with the video configuration;
+    /// (0, 0) unless the panel's shape is far from the picture's.
+    pub fn margins(&self) -> (u32, u32) {
+        margins_for(self.resolution, self.panel)
+    }
+
+    /// The part of the picture the phone draws into, and the part shown:
+    /// x, y, width, height. All of it without margins.
+    pub fn content(&self) -> (u32, u32, u32, u32) {
+        let (w, h) = self.size();
+        let (mw, mh) = self.margins();
+        (mw / 2, mh / 2, w - mw, h - mh)
+    }
+
+    /// Where a touch goes: the origin added to it and the size the panel
+    /// is scaled to. Without margins the picture's size from (0, 0).
+    pub fn touch_area(&self) -> (u32, u32, u32, u32) {
+        let (x, y, w, h) = self.content();
+        match self.wide_touch {
+            WideTouch::Content => (0, 0, w, h),
+            WideTouch::Frame => (x, y, w, h),
+        }
+    }
+
+    /// The size the touchscreen is announced with: the space `touch_area`
+    /// sends in.
+    pub fn touchscreen(&self) -> (u32, u32) {
+        match self.wide_touch {
+            WideTouch::Content => {
+                let (_, _, w, h) = self.content();
+                (w, h)
+            }
+            WideTouch::Frame => self.size(),
+        }
     }
 
     fn resolution_type(&self) -> i32 {
@@ -792,7 +864,8 @@ fn audio_sink(id: u8, stream: i32, rate: u32, channels: u32) -> Service {
 /// status services, the identification and the ping cadence (some phones
 /// reject a response without a connection configuration).
 pub fn service_discovery_response(offer: &Offer) -> ServiceDiscoveryResponse {
-    let (width, height) = offer.size();
+    let (width, height) = offer.touchscreen();
+    let (width_margin, height_margin) = offer.margins();
     let channels = vec![
         Service {
             id: i32::from(CH_SENSOR),
@@ -819,8 +892,8 @@ pub fn service_discovery_response(offer: &Offer) -> ServiceDiscoveryResponse {
                     .map(|c| VideoConfiguration {
                         codec_resolution: Some(offer.resolution_type()),
                         frame_rate: Some(if offer.fps == 60 { FPS_60 } else { FPS_30 }),
-                        width_margin: Some(0),
-                        height_margin: Some(0),
+                        width_margin: Some(width_margin),
+                        height_margin: Some(height_margin),
                         density: Some(offer.dpi),
                         pixel_aspect_ratio_e4: Some(10000),
                         // The phone maps each configuration to a codec
@@ -966,8 +1039,93 @@ mod tests {
         assert_eq!(bytes_field(&[0x22, 0xff, 0xff, 0xff, 0xff, 0x0f], 4), None);
     }
 
+    fn on_panel(resolution: u32, panel: (u32, u32)) -> Offer {
+        Offer {
+            resolution,
+            panel: Some(panel),
+            ..offer()
+        }
+    }
+
+    #[test]
+    fn a_panel_of_another_shape_gets_the_middle_of_the_picture() {
+        // 8:3, 1600x600: the height is given up, in every tier.
+        for (tier, margins, content) in [
+            (1, (0, 180), (0, 90, 800, 300)),
+            (2, (0, 240), (0, 120, 1280, 480)),
+            (3, (0, 360), (0, 180, 1920, 720)),
+        ] {
+            let o = on_panel(tier, (1600, 600));
+            assert_eq!(
+                (o.margins(), o.content()),
+                (margins, content),
+                "tier {tier}"
+            );
+            // Touch in the content's own pixels, announced that size.
+            let (_, _, w, h) = content;
+            assert_eq!(o.touch_area(), (0, 0, w, h));
+            assert_eq!(o.touchscreen(), (w, h));
+            // The other reading: the whole picture's pixels.
+            let frame = Offer {
+                wide_touch: WideTouch::Frame,
+                ..o
+            };
+            assert_eq!(frame.touch_area(), content);
+            assert_eq!(frame.touchscreen(), o.size());
+            let sdr = service_discovery_response(&o);
+            for c in &video(&sdr).video_configs {
+                assert_eq!(
+                    (c.width_margin, c.height_margin),
+                    (Some(0), Some(margins.1))
+                );
+                assert_eq!(c.pixel_aspect_ratio_e4, Some(10000));
+            }
+        }
+        // A taller panel gives up width: 4:3 at 720p shows 960x720.
+        let o = on_panel(2, (1024, 768));
+        assert_eq!((o.margins(), o.content()), ((320, 0), (160, 0, 960, 720)));
+        // Rounded to four, so the content starts on an even pixel.
+        let o = on_panel(1, (1000, 300));
+        assert_eq!((o.margins(), o.content()), ((0, 240), (0, 120, 800, 240)));
+        let o = on_panel(1, (997, 413));
+        assert_eq!(o.margins().1 % 4, 0);
+        // Never more than three quarters, whatever the panel.
+        assert_eq!(on_panel(1, (4000, 100)).margins(), (0, 360));
+        assert_eq!(on_panel(1, (0, 0)).margins(), (0, 0));
+    }
+
+    #[test]
+    fn a_panel_near_the_pictures_shape_is_offered_what_it_always_was() {
+        for tier in 1..=3 {
+            let plain = Offer {
+                resolution: tier,
+                ..offer()
+            };
+            let mut want = [0u8; 1024];
+            let n = encode_into(&service_discovery_response(&plain), &mut want).expect("fits");
+            for panel in [(800, 480), (1024, 600), (1280, 720), (1920, 1080)] {
+                for wide_touch in [WideTouch::Content, WideTouch::Frame] {
+                    let o = Offer {
+                        wide_touch,
+                        ..on_panel(tier, panel)
+                    };
+                    assert_eq!(o.margins(), (0, 0), "{panel:?} tier {tier}");
+                    let (w, h) = o.size();
+                    assert_eq!(o.content(), (0, 0, w, h));
+                    assert_eq!(o.touch_area(), (0, 0, w, h));
+                    assert_eq!(o.touchscreen(), (w, h));
+                    let mut got = [0u8; 1024];
+                    let m = encode_into(&service_discovery_response(&o), &mut got).expect("fits");
+                    assert_eq!(got[..m], want[..n], "{panel:?} tier {tier}");
+                }
+            }
+        }
+    }
+
     fn offer() -> Offer {
         Offer {
+            panel: None,
+            wide_touch: WideTouch::Content,
             resolution: 1,
             codecs: [Some(Codec::H264), None],
             fps: 30,
