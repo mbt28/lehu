@@ -203,6 +203,15 @@ const char *lehu_dec_name(const struct lehu_dec *d)
 	return d && d->ctx && d->ctx->codec ? d->ctx->codec->name : "";
 }
 
+/*
+ * The reference pictures the stream says it keeps (the SPS's
+ * max_num_ref_frames), known once a picture has been decoded; 0 before.
+ */
+int lehu_dec_refs(const struct lehu_dec *d)
+{
+	return d && d->ctx ? d->ctx->refs : 0;
+}
+
 static void hand_out(struct lehu_dec *d, lehu_picture_cb cb, void *cb_ctx)
 {
 	if (d->frame->format != AV_PIX_FMT_DRM_PRIME)

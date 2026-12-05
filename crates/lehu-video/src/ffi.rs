@@ -90,6 +90,7 @@ mod real {
             err_len: usize,
         ) -> *mut Dec;
         fn lehu_dec_name(d: *const Dec) -> *const c_char;
+        fn lehu_dec_refs(d: *const Dec) -> c_int;
         fn lehu_dec_push(
             d: *mut Dec,
             data: *const u8,
@@ -189,6 +190,12 @@ mod real {
                 .into_owned()
         }
 
+        /// The reference pictures the stream keeps, once one is decoded.
+        pub fn refs(&self) -> i32 {
+            // SAFETY: the context is open.
+            unsafe { lehu_dec_refs(self.0.as_ptr()) }
+        }
+
         /// Decode one access unit (`PADDING` readable bytes must follow
         /// `data`; `AccessUnit::padded` guarantees it). `f` sees each picture
         /// while it is in hand. Ok with the picture count, or the decoder's
@@ -256,6 +263,10 @@ mod stub {
 
         pub fn name(&self) -> String {
             String::new()
+        }
+
+        pub fn refs(&self) -> i32 {
+            0
         }
 
         pub fn push(

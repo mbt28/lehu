@@ -234,6 +234,7 @@ impl Decoder {
             shown_at_line: 0,
             superseded_at_line: 0,
             failures: 0,
+            refs_said: false,
         };
         let thread = std::thread::Builder::new()
             .name("video-decode".into())
@@ -334,6 +335,8 @@ struct Worker {
     shown_at_line: u32,
     superseded_at_line: u32,
     failures: u32,
+    /// The stream's reference count has been logged.
+    refs_said: bool,
 }
 
 impl Worker {
@@ -516,7 +519,15 @@ impl Worker {
         let result = self.raw.push(data, &mut on_picture);
         self.reporter.window = window;
         match result {
-            Ok(_) => {
+            Ok(n) => {
+                if n > 0 && !std::mem::replace(&mut self.refs_said, true) {
+                    // What the decoder's pool has to hold besides the
+                    // pictures on their way to the screen.
+                    log::info!(
+                        "video: the stream keeps {} reference pictures",
+                        self.raw.refs()
+                    );
+                }
                 self.failures = 0;
                 true
             }
