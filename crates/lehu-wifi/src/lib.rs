@@ -186,26 +186,66 @@ impl AccessPoint {
         p
     }
 
-    /// The radio part of the effective configuration.
+    /// The access point as its file has it, when the settings say another
+    /// name, passphrase or channel: what they are to follow, since the
+    /// file is what hostapd runs from. `None` when they agree, and when
+    /// the file is missing or holds nothing the screens could write back
+    /// (an open network, a name or passphrase outside WPA2's limits); a
+    /// channel of 0 (hostapd's choice) reads as the settings' own.
+    pub fn ahead_of(settings: &Wifi) -> Option<Params> {
+        let text = fs::read_to_string(&settings.hostapd_conf).ok()?;
+        let mut p = Params::default();
+        parse_into(&text, &mut p);
+        check(&p.ssid, &p.passphrase).ok()?;
+        if p.channel == 0 {
+            p.channel = settings.channel;
+        }
+        (p.ssid != settings.ssid
+            || p.passphrase != settings.passphrase
+            || p.channel != settings.channel)
+            .then_some(p)
+    }
+
+    /// The radio part of the effective configuration. A file without a
+    /// country reads with the settings' one, which the next write puts
+    /// into it.
     pub fn read_radio(settings: &Wifi) -> Result<Radio, Error> {
         let text = fs::read_to_string(&settings.hostapd_conf).map_err(Error::Read)?;
-        Ok(parse_radio(&text))
+        let mut radio = parse_radio(&text);
+        if radio.country.is_empty() {
+            radio.country = settings.country.clone();
+        }
+        Ok(radio)
     }
 
     /// Change the advertised network: rewrite ssid and passphrase in
     /// hostapd's config atomically, then restart the AP with the configured
     /// command so the change takes effect. The config is left untouched
-    /// when the values are outside what WPA2 accepts.
+    /// when the values are outside what WPA2 accepts. The settings'
+    /// country, when there is one, is written with them.
     pub fn configure(settings: &Wifi, ssid: &str, passphrase: &str) -> Result<Applied, Error> {
         check(ssid, passphrase)?;
-        Self::edit(settings, |text| rewrite(text, ssid, passphrase))?;
+        Self::edit(settings, |text| {
+            rewrite_country(&rewrite(text, ssid, passphrase), &settings.country)
+        })?;
         log::info!("wifi: access point -> '{ssid}'");
         Ok(restart(settings))
     }
 
     /// Change the radio -- band, channel, width, country -- the same way.
     /// Refused, the file untouched, unless hostapd would start with it.
+    /// A radio without a country takes the settings' one.
     pub fn configure_radio(settings: &Wifi, radio: &Radio) -> Result<Applied, Error> {
+        let with_country;
+        let radio = if radio.country.is_empty() && !settings.country.is_empty() {
+            with_country = Radio {
+                country: settings.country.clone(),
+                ..radio.clone()
+            };
+            &with_country
+        } else {
+            radio
+        };
         check_radio(radio)?;
         Self::edit(settings, |text| rewrite_radio(text, radio))?;
         log::info!(
@@ -336,6 +376,37 @@ pub fn rewrite(text: &str, ssid: &str, passphrase: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The config text carrying `country` (`country_code`, and `ieee80211d=1`
+/// so the beacons say it), every other line kept as it is. Left as it
+/// stands when `country` is empty or not a code: a country already in the
+/// file is never taken out. Left as well when the file's band, channel and
+/// width are not allowed there: hostapd would not start, and the radio's
+/// screen is where the country and the channel change together.
+pub fn rewrite_country(text: &str, country: &str) -> String {
+    let mut radio = parse_radio(text);
+    if country.is_empty() || radio.country == country {
+        return text.to_string();
+    }
+    let allowed_before = check_radio(&radio).is_ok();
+    let was = std::mem::replace(&mut radio.country, country.to_string());
+    if let Err(e) = check_radio(&radio)
+        && (allowed_before || matches!(e, Error::Country))
+    {
+        log::warn!(
+            "wifi: the country stays '{was}', not '{country}': {e} (channel {})",
+            radio.channel
+        );
+        return text.to_string();
+    }
+    set_directives(
+        text,
+        &[
+            ("country_code", Some(country.to_string())),
+            ("ieee80211d", Some("1".into())),
+        ],
+    )
 }
 
 /// Write `body` to `path` through a temporary file next to it, synced and
@@ -608,6 +679,124 @@ wpa_key_mgmt=WPA-PSK\n"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A 5 GHz file as a system generates it, with lines LEHU does not own.
+    const FIVE: &str = "interface=wlan0\n\
+driver=nl80211\n\
+ctrl_interface=/var/run/hostapd\n\
+ssid=LEHU-1a2b\n\
+country_code=LU\n\
+ieee80211d=1\n\
+hw_mode=a\n\
+channel=36\n\
+ieee80211n=1\n\
+wmm_enabled=1\n\
+dtim_period=1\n\
+wpa=2\n\
+wpa_key_mgmt=WPA-PSK\n\
+rsn_pairwise=CCMP\n\
+wpa_passphrase=0123456789abcdef\n";
+
+    #[test]
+    fn the_country_is_written_when_set_and_never_taken_out() {
+        // No country of ours: the file's own stays, nothing is added.
+        assert_eq!(rewrite_country(FIVE, ""), FIVE);
+        assert_eq!(rewrite_country(CONF, ""), CONF);
+        // Set: both lines, appended when the file had none.
+        let out = rewrite_country(CONF, "LU");
+        assert_eq!(out, format!("{CONF}country_code=LU\nieee80211d=1\n"));
+        assert_eq!(rewrite_country(&out, "LU"), out, "twice is the same");
+        assert_eq!(parse_radio(&out).country, "LU");
+        // Replaced where it stood, ieee80211d turned on.
+        let out = rewrite_country("country_code=DE\nieee80211d=0\nchannel=6\n", "LU");
+        assert_eq!(out, "country_code=LU\nieee80211d=1\nchannel=6\n");
+        // A channel the new country does not have: the file as it was.
+        let upper = "country_code=US\nhw_mode=a\nchannel=149\n";
+        assert_eq!(rewrite_country(upper, "LU"), upper);
+        // Not a code: nothing of it reaches the file.
+        assert_eq!(rewrite_country(CONF, "lu"), CONF);
+        assert_eq!(rewrite_country(CONF, "L\nx=1"), CONF);
+    }
+
+    #[test]
+    fn a_5ghz_file_keeps_its_band_and_the_lines_that_are_not_ours() {
+        let dir = std::env::temp_dir().join(format!("lehu-wifi-five-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hostapd.conf");
+        fs::write(&path, FIVE).unwrap();
+        let mut settings = Wifi {
+            hostapd_conf: path.to_string_lossy().into_owned(),
+            ap_restart_command: String::new(),
+            ..Wifi::default()
+        };
+        // What the phones are told is the file's, not the settings'.
+        let p = AccessPoint::read(&settings);
+        assert_eq!(
+            (p.ssid.as_str(), p.passphrase.as_str(), p.channel),
+            ("LEHU-1a2b", "0123456789abcdef", 36)
+        );
+        let radio = AccessPoint::read_radio(&settings).unwrap();
+        assert_eq!(
+            radio,
+            Radio {
+                band: Band::G5,
+                channel: 36,
+                width: 20,
+                country: "LU".into()
+            }
+        );
+        // The settings still say the defaults: they are to follow the
+        // file, never the file them.
+        let ahead = AccessPoint::ahead_of(&settings).expect("they differ");
+        assert_eq!(
+            (
+                ahead.ssid.as_str(),
+                ahead.passphrase.as_str(),
+                ahead.channel
+            ),
+            ("LEHU-1a2b", "0123456789abcdef", 36)
+        );
+        let agreeing = Wifi {
+            ssid: "LEHU-1a2b".into(),
+            passphrase: "0123456789abcdef".into(),
+            channel: 36,
+            ..settings.clone()
+        };
+        assert_eq!(AccessPoint::ahead_of(&agreeing), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), FIVE, "only read");
+        // A new name and passphrase: those two lines and nothing else.
+        AccessPoint::configure(&settings, "Car", "newsecret").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            FIVE.replace("ssid=LEHU-1a2b", "ssid=Car")
+                .replace("0123456789abcdef", "newsecret")
+        );
+        // The radio written back as read: the file as it was.
+        AccessPoint::configure_radio(&settings, &radio).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // A country of ours over the file's.
+        settings.country = "DE".into();
+        AccessPoint::configure(&settings, "Car", "newsecret").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("country_code=DE\nieee80211d=1\nhw_mode=a\nchannel=36\n"));
+        assert!(text.contains("ctrl_interface=/var/run/hostapd\n"));
+        // A file without one reads with ours, and a radio without one is
+        // written with it.
+        fs::write(&path, CONF).unwrap();
+        assert_eq!(AccessPoint::read_radio(&settings).unwrap().country, "DE");
+        let bare = Radio {
+            band: Band::G2,
+            channel: 11,
+            width: 20,
+            country: String::new(),
+        };
+        AccessPoint::configure_radio(&settings, &bare).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("channel=11\n"));
+        assert!(text.contains("country_code=DE\nieee80211d=1\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_missing_config_reads_as_an_empty_ap() {
         let settings = Wifi {
@@ -626,5 +815,6 @@ wpa_key_mgmt=WPA-PSK\n"
             AccessPoint::configure(&settings, "LEHU", "lehu1234"),
             Err(Error::Read(_))
         ));
+        assert_eq!(AccessPoint::ahead_of(&settings), None, "no file to follow");
     }
 }

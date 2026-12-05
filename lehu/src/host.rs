@@ -686,6 +686,33 @@ impl AppHost {
     }
 
     /// The access point was reconfigured since the last call.
+    /// At start: the access point's name, passphrase and channel as its
+    /// hostapd.conf has them, mirrored into the settings when they differ.
+    /// The file wins: the phones are told from it, and the screens must
+    /// show the same, or changing the name alone would write the settings'
+    /// passphrase over one the system generated. Nothing is written to
+    /// the file and the access point is not restarted.
+    pub fn mirror_access_point(&mut self) {
+        let Some(ap) = AccessPoint::ahead_of(&self.settings.wifi) else {
+            return;
+        };
+        log::info!(
+            "wifi: the settings follow {}: '{}', channel {}",
+            self.settings.wifi.hostapd_conf,
+            ap.ssid,
+            ap.channel
+        );
+        if ap.ssid != self.settings.wifi.ssid {
+            self.persist_any("wifi.ssid", ap.ssid.as_str());
+        }
+        if ap.passphrase != self.settings.wifi.passphrase {
+            self.persist_any("wifi.passphrase", ap.passphrase.as_str());
+        }
+        if ap.channel != self.settings.wifi.channel {
+            self.persist_any("wifi.channel", ap.channel);
+        }
+    }
+
     pub fn take_ap_changed(&mut self) -> bool {
         std::mem::take(&mut self.ap_changed)
     }
@@ -1840,6 +1867,13 @@ impl Host for AppHost {
         // the wireless listeners start over.
         if radio.channel != self.settings.wifi.channel {
             self.persist_any("wifi.channel", radio.channel);
+        }
+        // The country as the file has it now, so a later change of the
+        // name does not write an older one of ours over it.
+        if let Ok(now) = AccessPoint::read_radio(&self.settings.wifi)
+            && now.country != self.settings.wifi.country
+        {
+            self.persist_any("wifi.country", now.country.as_str());
         }
         self.ap_changed = true;
         Ok(applied)

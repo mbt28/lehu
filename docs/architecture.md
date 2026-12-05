@@ -42,7 +42,7 @@ boards too.
 | `lehu-drm` | DRM/KMS planes, dma-buf import, the overlay window |
 | `lehu-input` | evdev: the touchscreen and Bluetooth keyboards, routed to the screens or the phone |
 | `lehu-usb` | USB hotplug from the kernel's uevent socket, the bus scan, the port reset |
-| `lehu-bt` | BlueZ over libdbus: the pairing agent, HID devices, RFCOMM profiles |
+| `lehu-bt` | BlueZ over libdbus: the pairing agent, HID devices, RFCOMM profiles; or, for a Bluetooth chip with its own stack, the btlink daemon's sockets |
 | `lehu-wifi` | the access point's configuration, read from hostapd and rewritten |
 | `lehu-camera` | the V4L2 reversing camera on the video plane, its inputs and picture levels |
 | `lehu-image` | JPEG and PNG decoding for album art |

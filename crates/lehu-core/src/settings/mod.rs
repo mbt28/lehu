@@ -209,13 +209,33 @@ pub struct Wifi {
     pub ssid: String,
     pub passphrase: String,
     pub channel: u32,
+    /// The regulatory domain, two letters ("LU"); empty: none of ours. Set,
+    /// the hostapd.conf LEHU writes carries it (`country_code`, and
+    /// `ieee80211d=1`); a country picked on the screens is mirrored here.
+    pub country: String,
     pub ap_ip: String,
+}
+
+/// What `lehu-bt` reaches the Bluetooth chip through.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BluetoothBackend {
+    /// BlueZ over D-Bus.
+    #[default]
+    Bluez,
+    /// A chip with its own stack, behind the system's btlink daemon and
+    /// its Unix sockets: phones only, no input devices.
+    Btlink,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct Bluetooth {
     pub name: String,
+    pub backend: BluetoothBackend,
+    /// Where btlink's sockets are (`ctl.sock`, `aa.sock`, `iap2.sock`);
+    /// read only by the btlink backend.
+    pub btlink_dir: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -495,6 +515,7 @@ impl Default for Wifi {
             ssid: "LEHU".into(),
             passphrase: "lehu1234".into(),
             channel: 6,
+            country: String::new(),
             ap_ip: "192.168.53.1".into(),
         }
     }
@@ -504,6 +525,8 @@ impl Default for Bluetooth {
     fn default() -> Self {
         Self {
             name: "LEHU".into(),
+            backend: BluetoothBackend::Bluez,
+            btlink_dir: "/run/btlink".into(),
         }
     }
 }
@@ -691,6 +714,20 @@ impl Settings {
                 "wifi.passphrase is {pass} bytes, not 8..=63, using the default"
             ));
             self.wifi.passphrase = Wifi::default().passphrase;
+        }
+        // hostapd takes the code in capitals; anything else would be a
+        // line it refuses to start with.
+        let country = self.wifi.country.to_ascii_uppercase();
+        if !country.is_empty()
+            && (country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            notes.push(format!(
+                "wifi.country = {:?} is not a two-letter code, using none",
+                self.wifi.country
+            ));
+            self.wifi.country.clear();
+        } else {
+            self.wifi.country = country;
         }
         if self.camera.inputs.len() > 4 {
             notes.push(format!(
@@ -1202,6 +1239,38 @@ mod tests {
             (RouteBy::Shortest, true)
         );
         assert!(toml::from_str::<Settings>("[map]\nroute-by = \"scenic\"").is_err());
+    }
+
+    #[test]
+    fn bluetooth_is_bluez_unless_btlink_is_asked_for() {
+        let bt = Settings::default().bluetooth;
+        assert_eq!(bt.backend, BluetoothBackend::Bluez);
+        assert_eq!(bt.btlink_dir, "/run/btlink");
+        let s: Settings =
+            toml::from_str("[bluetooth]\nbackend = \"btlink\"\nbtlink-dir = \"/tmp/b\"\n").unwrap();
+        assert_eq!(s.bluetooth.backend, BluetoothBackend::Btlink);
+        assert_eq!(s.bluetooth.btlink_dir, "/tmp/b");
+        assert_eq!(s.bluetooth.name, "LEHU", "the rest stays");
+        let s: Settings = toml::from_str("[bluetooth]\nbackend = \"bluez\"\n").unwrap();
+        assert_eq!(s.bluetooth.backend, BluetoothBackend::Bluez);
+        assert!(toml::from_str::<Settings>("[bluetooth]\nbackend = \"hci\"").is_err());
+        assert!(toml::from_str::<Settings>("[bluetooth]\nbtlink_dir = \"/x\"").is_err());
+    }
+
+    #[test]
+    fn the_country_is_none_unless_set_and_two_letters() {
+        assert_eq!(Settings::default().wifi.country, "");
+        let mut s: Settings = toml::from_str("[wifi]\ncountry = \"lu\"\n").unwrap();
+        assert!(s.normalize().is_empty());
+        assert_eq!(s.wifi.country, "LU", "written as hostapd takes it");
+        for bad in ["LUX", "L", "L1", "L\\nx"] {
+            let mut s: Settings =
+                toml::from_str(&format!("[wifi]\ncountry = \"{bad}\"\n")).unwrap();
+            let notes = s.normalize();
+            assert_eq!(notes.len(), 1, "{bad}: {notes:?}");
+            assert!(notes[0].starts_with("wifi.country"), "{notes:?}");
+            assert_eq!(s.wifi.country, "");
+        }
     }
 
     #[test]

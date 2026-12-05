@@ -104,10 +104,21 @@ ap-restart-command = "/etc/init.d/S44ap stop; /etc/init.d/S44ap start"
 ssid = "LEHU"
 passphrase = "lehu1234"
 channel = 6
+# The regulatory domain, two letters (for example "LU"). Empty: LEHU writes
+# none, and a country_code already in the file stays. Set, every
+# hostapd.conf LEHU writes carries country_code and ieee80211d=1; a country
+# picked under Settings > Wireless is mirrored here. 5 GHz needs one.
+country = ""
 ap-ip = "192.168.53.1"
 
 [bluetooth]
 name = "LEHU"
+# "bluez": BlueZ over D-Bus. "btlink": a Bluetooth chip with its own stack,
+# reached through the system's btlink daemon and its Unix sockets in
+# btlink-dir (ctl.sock, aa.sock, iap2.sock); phones only, no keyboards, and
+# pairing is the chip's own business.
+backend = "bluez"
+btlink-dir = "/run/btlink"
 
 [audio]
 # The ALSA PCM opened directly, no plugin layer. Chosen under Settings >

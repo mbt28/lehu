@@ -293,7 +293,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         );
         lehu_update::Updater::new(cfg, move || wake.wake())
     });
-    let host = AppHost::new(
+    let mut host = AppHost::new(
         settings,
         user,
         image,
@@ -302,6 +302,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         bt.clone(),
         updater,
     );
+    host.mirror_access_point();
     let mut screens = match &display {
         Some(d) if d.has_ui() => match Osd::new(host, width, height, rotate) {
             Ok(osd) => Some((

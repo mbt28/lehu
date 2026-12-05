@@ -45,6 +45,7 @@ packaging in [packaging/](../packaging) sets all of this up.
 | ffmpeg 6.1 or 8.x with the v4l2-request patches | video decoding, AAC |
 | libopus, ALSA, OpenSSL | audio, Android Auto's TLS |
 | libdbus, BlueZ with the `input` and `hog` plugins | Bluetooth (loaded at run time; without it, Bluetooth is off) |
+| or the btlink daemon | Bluetooth on a chip with its own stack (see [below](#bluetooth-through-btlink)) |
 | an HFP audio gateway (e.g. bluez-alsa) | wireless Android Auto: phones require a hands-free profile |
 | hostapd, a DHCP server on its interface | wireless phones |
 
@@ -75,7 +76,10 @@ The user is in the groups `video`, `input`, `audio`, `i2c`, `plugdev` and `netde
   [lehu-sudoers](../packaging/buildroot/package/lehu/files/lehu-sudoers).
 - hostapd's configuration readable by the user's group (it holds the
   passphrase, so mode 0640), and writable if the access point is to be
-  changed from the screens.
+  changed from the screens. LEHU writes a file `<name>.tmp` beside it and
+  renames it over the old one, so its directory must be writable by the
+  group too (for example `/etc/hostapd/`, `root:lehu`, mode 0770); the new
+  file belongs to the user, mode 0600.
 
 ## Files
 
@@ -167,3 +171,50 @@ state within a few seconds). Any of these starts it:
 - `dtim_period=1` in hostapd's configuration keeps Android Auto smooth for
   phones in Wi-Fi power save.
 - No other Bluetooth agent may be the default agent.
+- The access point's name, passphrase and channel are hostapd's: LEHU
+  reads them from the file at every start and its settings follow the
+  file. It writes the file, and runs `[wifi] ap-restart-command`, only
+  when they are changed on the screens. Lines it does not know stay as
+  they are. With `[wifi] country = "LU"` (any two-letter code) every file
+  it writes carries `country_code=LU` and `ieee80211d=1`; with it empty a
+  `country_code` in the file is left alone.
+
+## Bluetooth through btlink
+
+For a head unit whose Bluetooth chip runs its own stack (no HCI, no
+BlueZ), `[bluetooth] backend = "btlink"` makes LEHU speak to a system
+daemon, btlink, instead of BlueZ. Wireless phones only: no keyboards or
+remotes, and pairing is the chip's business. libdbus and BlueZ are not
+needed then.
+
+The image provides the daemon and its sockets in `[bluetooth] btlink-dir`
+(`/run/btlink` by default), stream sockets the user can connect to
+(`root:lehu`, mode 0660):
+
+| Socket | Carries |
+|---|---|
+| `ctl.sock` | lines of text ending in a newline, both ways |
+| `aa.sock` | the bytes of the phone's Android Auto wireless RFCOMM channel (`4de17a00-52cb-11e6-bdf4-0800200c9a66`) |
+| `iap2.sock` | the bytes of the phone's iAP2 RFCOMM channel (`00000000-deca-fade-deca-deafdecacaff`) |
+
+On `ctl.sock` the daemon first says where it stands, then what happens:
+
+| Line | Meaning |
+|---|---|
+| `local <address> <name>` | the chip's own address and name |
+| `connected <address> <name>` | a phone is connected |
+| `disconnected [<address>]` | it left |
+| `link aa up <address>`, `link iap2 up <address>` | that channel is open: its socket can be connected |
+| `link aa down [<address>]`, `link iap2 down [<address>]` | it closed |
+| `paired <address> <name>`, `at <text>` | logged only |
+
+LEHU sends `name <text>` (when the chip's name is not `[bluetooth] name`),
+`disconnect`, `forget <address>` and `connect <address>`; each is answered
+by `ok` or `err <reason>`, and `err unsupported` is taken as an answer
+like any other. Lines it does not know are ignored on both sides.
+
+LEHU connects `aa.sock` or `iap2.sock` once for every `link ... up`, and
+once more when its session starts over while the link stays up, after
+closing the old connection; the daemon keeps what the phone sent meanwhile, refuses the connection while the link is down, and closes
+it when the link goes. Without the daemon Bluetooth shows as off and
+`ctl.sock` is tried every 3 seconds.
