@@ -120,9 +120,11 @@ pub enum VideoCodec {
 }
 
 /// The cipher offered to an Android phone for the TLS session, of which
-/// the phone takes its pick. `Auto` follows the CPU: AES-GCM first where
-/// it has AES and carry-less multiply instructions (ChaCha20 still
-/// offered), ChaCha20-Poly1305 alone where it has not, since AES-GCM in
+/// the phone takes its pick. `Auto` follows the hardware: AES-GCM first
+/// where the CPU has AES and carry-less multiply instructions (ChaCha20
+/// still offered); where it has not but the kernel has a crypto engine's
+/// AES behind its sockets, the AES-CBC suites the engine carries first,
+/// then ChaCha20; ChaCha20-Poly1305 alone otherwise, since AES-GCM in
 /// software costs four times as much.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -133,6 +135,10 @@ pub enum Cipher {
     /// AES-GCM first and everything else after it, whatever the CPU has:
     /// for a phone that refuses ChaCha20.
     Aes,
+    /// The AES-CBC suites first, their AES through the kernel's sockets
+    /// whatever driver is behind them, then ChaCha20: to try that path
+    /// on a kernel that has only its software.
+    Engine,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1253,6 +1259,7 @@ mod tests {
             ("auto", Cipher::Auto),
             ("chacha20", Cipher::Chacha20),
             ("aes", Cipher::Aes),
+            ("engine", Cipher::Engine),
         ] {
             let got = aa(&format!("[android-auto]\ncipher = \"{name}\""));
             assert_eq!(got.cipher(), cipher);
@@ -1268,6 +1275,8 @@ mod tests {
         assert_eq!(both.cipher(), Cipher::Aes);
         let both = aa("[android-auto]\nforce-chacha20 = false\ncipher = \"chacha20\"");
         assert_eq!(both.cipher(), Cipher::Chacha20);
+        let both = aa("[android-auto]\nforce-chacha20 = true\ncipher = \"engine\"");
+        assert_eq!(both.cipher(), Cipher::Engine);
         // The old key is written back only where a file had it.
         assert!(!to_toml(&Settings::default()).contains("force-chacha20"));
         let mut kept = Settings::default();

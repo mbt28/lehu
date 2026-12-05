@@ -77,7 +77,8 @@ same ABI, and their float code is software.
 | | With | Without, or built without |
 |---|---|---|
 | a float unit | AAC by ffmpeg's float decoder (`aac`) | AAC by its fixed-point decoder (`aac_fixed`) |
-| AES and carry-less multiply instructions | Android Auto is offered AES-GCM first, ChaCha20 after it | Android Auto is offered ChaCha20-Poly1305 alone |
+| AES and carry-less multiply instructions | Android Auto is offered AES-GCM first, ChaCha20 after it | see the next row |
+| else a crypto engine's `cbc(aes)` behind the kernel's sockets | Android Auto is offered the AES-CBC suites first, their AES by the engine, ChaCha20 after them | Android Auto is offered ChaCha20-Poly1305 alone |
 
 - The mixer, the resampler, the volume and the microphone are integers
   on every board: they cost a few per cent of the smallest core, and one
@@ -85,19 +86,37 @@ same ABI, and their float code is software.
   image built libopus; LEHU says which at start, and warns of a float
   one on a CPU without a float unit.
 - Android Auto's cipher is the phone's pick of what is offered, so
-  `android-auto.cipher` ("auto", "chacha20", "aes") decides only the
-  offer. OpenSSL finds the CPU's instructions by itself.
+  `android-auto.cipher` ("auto", "chacha20", "aes", "engine") decides
+  only the offer. OpenSSL finds the CPU's instructions by itself.
 - CarPlay's streams are ChaCha20-Poly1305 by its protocol: no AES
   hardware of any kind can carry them.
 - A crypto engine of the SoC (the kernel's `sun8i-ce` and the like,
-  reached through AF_ALG sockets) is looked for at start and named in
-  the log, and nothing more: such engines carry AES in ECB and CBC, not
-  the GCM or ChaCha20 a phone's stream is in, and a cipher behind a
-  socket costs two system calls a record.
+  reached through AF_ALG sockets) carries AES in ECB and CBC, not the
+  GCM or ChaCha20 a phone's stream is in by choice. What it can carry
+  of a TLS session is the AES of the CBC suites
+  (`ECDHE-RSA-AES128-SHA` and its kin), so those are what is offered
+  first where one is found: `lehu_core::kcrypto` binds `cbc(aes)` and
+  reads from `/proc/crypto` which driver answers, and only a driver
+  that is not the kernel's software counts. OpenSSL's own `afalg`
+  engine then does the carrying (`lehu_aa::afalg`): it is made the
+  process's default for AES-CBC, checked against a known answer, and
+  left alone if it does not load, in which case the offer is ChaCha20
+  as before and the log says why. ChaCha20 stays in the offer, so a
+  phone that takes no CBC suite is served in the same handshake; "aa:
+  tls up" says which suite it took and whether the kernel carries it.
+- What this path costs is not the AES alone. A record is four system
+  calls through the engine (`sendmsg`, `io_submit`, a `read` of an
+  eventfd, `io_getevents`) and a copy each way, whatever its size up to
+  TLS's 16 KB (AF_ALG takes 64 KB a request); and the suites' MAC,
+  HMAC-SHA1 or HMAC-SHA256, is computed in software over every byte,
+  where ChaCha20-Poly1305 is cipher and MAC in one pass. Whether a
+  board gains is for `hwbench` to say on that board; `cipher =
+  "chacha20"` in its `lehu.toml` is the way back.
 
 The `hwbench` example of the `lehu` package measures all of it on the
-board it runs on: each TLS cipher through OpenSSL, CarPlay's cipher, the
-kernel's AES through AF_ALG, and both AAC decoders
+board it runs on: each TLS cipher through OpenSSL, the CBC suites again
+with their AES by the kernel, CarPlay's cipher, the kernel's AES through
+AF_ALG by itself, and both AAC decoders
 (`cargo build --release -p lehu --example hwbench`, then
 `hwbench [--aac FILE.aac]`).
 

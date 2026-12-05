@@ -77,17 +77,36 @@ image's to build:
   F1C200s's core) and is warned of.
 - **OpenSSL** with its assembly (not `no-asm`): it carries ChaCha20 and
   AES-GCM by the CPU's instructions where there are any, found by itself.
-- **The SoC's crypto engine** (optional; nothing uses it yet): the
-  kernel's driver for it (`CONFIG_CRYPTO_DEV_SUN8I_CE` for the D1's,
-  with its device tree node enabled) and the sockets a program reaches it
-  through: `CONFIG_CRYPTO_USER_API_SKCIPHER`, `CONFIG_CRYPTO_USER_API_AEAD`
-  and `CONFIG_CRYPTO_USER_API_HASH`. LEHU names what it finds in its log
-  ("kernel crypto: ..."), and the `hwbench` example measures it; whether
-  any traffic should go through it is decided from that figure.
+- **The SoC's crypto engine** (optional; T113, D1s), for Android Auto's
+  TLS. All of the following, or LEHU offers ChaCha20 as before and says
+  in its log which part was missing:
+  - the kernel's driver for the engine, `CONFIG_CRYPTO_DEV_SUN8I_CE` for
+    the D1's, with its device tree node enabled, so that `/proc/crypto`
+    lists `cbc-aes-sun8i-ce` with a higher priority than the software
+    `cbc(aes)`;
+  - the sockets a program reaches it through,
+    `CONFIG_CRYPTO_USER_API_SKCIPHER` (`_AEAD` and `_HASH` are not used),
+    and `CONFIG_AIO`, which OpenSSL's engine reads the result with;
+  - OpenSSL built with engines and with its afalg engine, installed as
+    `/usr/lib/engines-3/afalg.so`. Buildroot's `libopenssl` builds
+    neither as it comes: it needs `BR2_PACKAGE_LIBOPENSSL_ENGINES=y`
+    (without it OpenSSL is configured `no-engine`), the dynamic engine
+    left on, and the word `no-afalgeng` taken out of its configure line
+    in `package/libopenssl/libopenssl.mk`, which has no option for it.
+    Debian and Raspberry Pi OS ship the engine in `libssl3`.
+
+  To check on a board: `lehu --cpu` names the driver ("kernel crypto:
+  ... cbc(aes) is cbc-aes-sun8i-ce, an engine's") and the path taken;
+  LEHU's log then says "android auto: offering AES-CBC by the kernel
+  first" or why not, and with a phone "aa: tls up (ECDHE-RSA-AES128-SHA,
+  its AES by the kernel's cbc-aes-sun8i-ce)" or the suite the phone took
+  instead. The `hwbench` example measures the engine's suites beside
+  ChaCha20 through the same calls; where ChaCha20 is the faster of the
+  two, set `cipher = "chacha20"` under `[android-auto]`.
 
 A build with the cargo features `no-fpu` or `no-hw-crypto`
 (`cargo build --release -p lehu --features no-fpu,no-hw-crypto`) takes the
-fixed-point decoder and ChaCha20 whatever the CPU has.
+fixed-point decoder and ChaCha20 whatever the CPU and the kernel have.
 
 ## User and permissions
 

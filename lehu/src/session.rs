@@ -305,19 +305,28 @@ impl Driver {
         };
         let wifi = Some(settings.wifi.clone());
         let mut android = lehu_aa::Config::from_settings(settings);
-        // The cipher by what the CPU carries, unless the settings say.
-        android.suites = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths.aes);
+        // The cipher by what the hardware carries, unless the settings
+        // say: the CPU's instructions, else an engine behind the kernel,
+        // else ChaCha20; and ChaCha20 where the engine's part of libssl
+        // does not load.
+        let wanted = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths);
+        let (suites, why) = wanted.ready();
+        if let Some(why) = why {
+            log::warn!("android auto: the kernel's AES is not used: {why}");
+        }
+        android.suites = suites;
         log::info!(
-            "android auto: offering {} (android-auto.cipher = {:?}{})",
-            match android.suites {
-                lehu_aa::tls::Suites::Chacha20 => "ChaCha20-Poly1305 alone",
-                lehu_aa::tls::Suites::AesFirst => "AES-GCM first, then ChaCha20-Poly1305",
-            },
+            "android auto: offering {} (android-auto.cipher = {:?}{}{})",
+            suites.words(),
             settings.android_auto.cipher,
             match settings.android_auto.force_chacha20 {
                 Some(force)
                     if settings.android_auto.cipher == lehu_core::settings::Cipher::Auto =>
                     format!(", force-chacha20 = {force}"),
+                _ => String::new(),
+            },
+            match lehu_aa::afalg::driver() {
+                Some(driver) if suites.engine() => format!("; cbc(aes) is {driver}"),
                 _ => String::new(),
             }
         );

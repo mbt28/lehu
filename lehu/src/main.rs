@@ -79,12 +79,13 @@ fn main() -> ExitCode {
     match command.as_deref() {
         Some("--cpu") => {
             let features = Features::detect();
+            let kernel = lehu_core::kcrypto::probe();
             println!("{features}");
             println!(
                 "paths: {}",
-                cpu::Paths::choose(features, cpu::Build::this())
+                cpu::Paths::choose(features, cpu::Build::this(), kernel.engine_cbc())
             );
-            println!("kernel crypto: {}", lehu_core::kcrypto::probe());
+            println!("kernel crypto: {kernel}");
             ExitCode::SUCCESS
         }
         Some("--decoders") => decoders(&paths),
@@ -125,11 +126,12 @@ fn main() -> ExitCode {
             // What the CPU has and which paths this build takes for it,
             // chosen here once and handed down.
             let features = Features::detect();
-            let chosen = cpu::Paths::choose(features, cpu::Build::this());
+            let kernel = lehu_core::kcrypto::probe();
+            let chosen = cpu::Paths::choose(features, cpu::Build::this(), kernel.engine_cbc());
             match settings::load(&paths) {
                 Ok(loaded) => {
                     let system = loaded.settings.system.clone();
-                    match run::run(loaded, features, chosen) {
+                    match run::run(loaded, features, chosen, &kernel) {
                         run::Exit::Done(code) => code,
                         run::Exit::Power(action) => power_down(action, &system),
                     }

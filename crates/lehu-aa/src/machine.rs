@@ -64,7 +64,8 @@ pub struct Config {
     pub offer: Offer,
     /// What the phone is offered for the TLS session. From the settings
     /// alone it is the software cipher unless they say otherwise; the
-    /// program sets it again with what the CPU has (`Suites::choose`).
+    /// program sets it again with what the hardware has
+    /// (`Suites::choose`, `Suites::ready`).
     pub suites: Suites,
     pub night: NightMode,
     pub native_answer: NativeAnswer,
@@ -94,7 +95,11 @@ impl Config {
                 // The driver knows the panel.
                 panel: None,
             },
-            suites: Suites::choose(s.android_auto.cipher(), false),
+            suites: match s.android_auto.cipher() {
+                // The kernel's part needs the program's say (`ready`).
+                lehu_core::settings::Cipher::Engine => Suites::Chacha20,
+                cipher => Suites::choose(cipher, lehu_core::cpu::Paths::PLAIN),
+            },
             night: s.display.night_mode,
             native_answer: NativeAnswer::Native,
             keyframe_by_focus: false,
@@ -648,7 +653,7 @@ impl Machine {
         }
         self.scratch = out;
         if done? {
-            log::info!("aa: tls up ({})", self.tls.cipher_name());
+            log::info!("aa: tls up ({})", self.tls.cipher_words());
             self.send(
                 CH_CONTROL,
                 Class::Plaintext,

@@ -4,13 +4,15 @@
 //! of its AES drivers belong to an engine of the SoC rather than to the
 //! CPU.
 //!
-//! Nothing of a session goes through here. [`probe`] says at start what the
-//! kernel has, for the log, and [`Alg`] is what the benchmark measures
-//! (`lehu/examples/hwbench.rs`): a cipher behind a socket costs two system
-//! calls and two copies a record, whoever computes it, so an engine has to
-//! be measured on the board before any traffic is given to it. The engines
-//! of these SoCs carry AES in ECB and CBC and the hashes; none carries GCM
-//! or ChaCha20, the two a phone's stream is in.
+//! [`probe`] says at start what the kernel has: whether `cbc(aes)` binds
+//! and which driver the kernel gives a socket for it, which decides whether
+//! Android Auto is offered the AES-CBC suites first (`cpu::Paths`,
+//! `lehu_aa::tls`; OpenSSL's afalg engine then carries their AES through
+//! such a socket). [`Alg`] is what the benchmark measures
+//! (`lehu/examples/hwbench.rs`): a cipher behind a socket costs system
+//! calls and copies a record, whoever computes it. The engines of these
+//! SoCs carry AES in ECB and CBC and the hashes; none carries GCM or
+//! ChaCha20.
 
 use std::fmt;
 use std::io;
@@ -28,19 +30,70 @@ pub struct Report {
     /// The drivers of `/proc/crypto` that carry AES and are not software:
     /// "cbc-aes-sun8i-ce" and the like.
     pub engines: Vec<String>,
+    /// The driver a `cbc(aes)` socket is given: the one of the highest
+    /// priority.
+    pub cbc_driver: Option<String>,
+    /// The same for `ecb(aes)`.
+    pub ecb_driver: Option<String>,
+}
+
+impl Report {
+    /// A `cbc(aes)` socket opens and an engine is behind it, not the
+    /// kernel's software: AES-CBC is worth sending there.
+    pub fn engine_cbc(&self) -> bool {
+        self.af_alg
+            && self.cbc
+            && self
+                .cbc_driver
+                .as_deref()
+                .is_some_and(|driver| !software(driver))
+    }
 }
 
 /// Asked once at start.
 pub fn probe() -> Report {
-    let engines = std::fs::read_to_string("/proc/crypto")
-        .map(|text| engines_in(&text))
-        .unwrap_or_default();
+    // Bound before the list is read: a template ("cbc(aes-generic)") is
+    // listed once something has asked for it.
+    let af_alg = socket().is_ok();
+    let cbc = bound("skcipher", "cbc(aes)").is_ok();
+    let ecb = bound("skcipher", "ecb(aes)").is_ok();
+    let gcm = bound("aead", "gcm(aes)").is_ok();
+    let text = std::fs::read_to_string("/proc/crypto").unwrap_or_default();
     Report {
-        af_alg: socket().is_ok(),
-        cbc: bound("skcipher", "cbc(aes)").is_ok(),
-        gcm: bound("aead", "gcm(aes)").is_ok(),
-        engines,
+        af_alg,
+        cbc,
+        gcm,
+        engines: engines_in(&text),
+        cbc_driver: cbc.then(|| driver_of(&text, "cbc(aes)")).flatten(),
+        ecb_driver: ecb.then(|| driver_of(&text, "ecb(aes)")).flatten(),
     }
+}
+
+/// The driver a socket bound to `name` is given, by a `/proc/crypto`
+/// text: of the drivers of that name a program may have, the one of the
+/// highest priority (the first of them, among equals). The kernel says no
+/// more directly which one a socket got.
+pub fn driver_of(proc_crypto: &str, name: &str) -> Option<String> {
+    let mut best: Option<(i64, &str)> = None;
+    for block in proc_crypto.split("\n\n") {
+        let field = |key: &str| {
+            block.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                (k.trim() == key).then(|| v.trim())
+            })
+        };
+        if field("name") != Some(name) || field("internal") == Some("yes") {
+            continue;
+        }
+        let Some(driver) = field("driver") else {
+            continue;
+        };
+        let priority = field("priority").and_then(|p| p.parse().ok()).unwrap_or(0);
+        if best.is_none_or(|(p, _)| priority > p) {
+            best = Some((priority, driver));
+        }
+    }
+    best.map(|(_, driver)| driver.to_string())
 }
 
 impl fmt::Display for Report {
@@ -61,7 +114,11 @@ impl fmt::Display for Report {
         } else {
             write!(f, "; an engine carries AES: {}", self.engines.join(", "))?;
         }
-        f.write_str("; not used, sessions stay on the library's ciphers")
+        match &self.cbc_driver {
+            Some(driver) if self.engine_cbc() => write!(f, "; cbc(aes) is {driver}, an engine's"),
+            Some(driver) => write!(f, "; cbc(aes) is {driver}, software"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -89,7 +146,10 @@ pub fn engines_in(proc_crypto: &str) -> Vec<String> {
     found
 }
 
-fn software(driver: &str) -> bool {
+/// Whether a driver's name is one of the kernel's software, generic or
+/// written for a CPU's instructions, rather than an engine's. By the names
+/// the kernel's own drivers go by: a guess, which the log lets one check.
+pub fn software(driver: &str) -> bool {
     const ENDS: [&str; 12] = [
         "-generic",
         "-lib",
@@ -375,26 +435,100 @@ type         : cipher
     }
 
     #[test]
-    fn the_report_says_what_was_found_and_that_it_is_not_used() {
-        let none = Report::default().to_string();
-        assert!(
-            none.starts_with("no AF_ALG; no engine carries AES"),
-            "{none}"
+    fn the_report_says_what_was_found() {
+        let none = Report::default();
+        assert_eq!(
+            none.to_string(),
+            "no AF_ALG; no engine carries AES, software drivers only"
         );
-        assert!(none.ends_with("not used, sessions stay on the library's ciphers"));
+        assert!(!none.engine_cbc());
         let some = Report {
             af_alg: true,
             cbc: true,
             gcm: false,
             engines: engines_in(ENGINE),
-        }
-        .to_string();
-        assert!(
-            some.starts_with("AF_ALG opens (cbc(aes) yes, gcm(aes) no); an engine carries AES: cbc-aes-sun8i-ce, ecb-aes-sun8i-ce;"),
-            "{some}"
+            cbc_driver: driver_of(ENGINE, "cbc(aes)"),
+            ecb_driver: driver_of(ENGINE, "ecb(aes)"),
+        };
+        assert_eq!(
+            some.to_string(),
+            "AF_ALG opens (cbc(aes) yes, gcm(aes) no); an engine carries AES: \
+             cbc-aes-sun8i-ce, ecb-aes-sun8i-ce; cbc(aes) is cbc-aes-sun8i-ce, an engine's"
         );
+        assert!(some.engine_cbc());
     }
 
+    /// With both the kernel's software and an engine's driver for a name,
+    /// the socket gets the one of the higher priority.
+    const BOTH: &str = "\
+name         : cbc(aes)
+driver       : cbc(aes-generic)
+priority     : 100
+internal     : no
+type         : skcipher
+
+name         : cbc(aes)
+driver       : cbc-aes-sun8i-ce
+priority     : 400
+internal     : no
+type         : skcipher
+
+name         : cbc(aes)
+driver       : __cbc-aes-hidden
+priority     : 900
+internal     : yes
+type         : skcipher
+
+name         : ecb(aes)
+driver       : ecb-aes-neonbs
+priority     : 250
+internal     : no
+type         : skcipher
+
+name         : ecb(aes)
+driver       : ecb(aes-generic)
+priority     : 100
+internal     : no
+type         : skcipher
+";
+
+    #[test]
+    fn a_socket_gets_the_driver_of_the_highest_priority() {
+        assert_eq!(
+            driver_of(BOTH, "cbc(aes)").as_deref(),
+            Some("cbc-aes-sun8i-ce")
+        );
+        assert_eq!(
+            driver_of(BOTH, "ecb(aes)").as_deref(),
+            Some("ecb-aes-neonbs")
+        );
+        assert_eq!(driver_of(BOTH, "gcm(aes)"), None);
+        assert_eq!(driver_of("", "cbc(aes)"), None);
+        let engine = |cbc: bool, af_alg: bool, driver: &str| {
+            Report {
+                af_alg,
+                cbc,
+                cbc_driver: Some(driver.to_string()),
+                ..Report::default()
+            }
+            .engine_cbc()
+        };
+        assert!(engine(true, true, "cbc-aes-sun8i-ce"));
+        // The kernel's software and a CPU's instructions are no engine,
+        assert!(!engine(true, true, "cbc(aes-generic)"));
+        assert!(!engine(true, true, "cbc-aes-ce"));
+        assert!(!engine(true, true, "cbc-aes-neonbs"));
+        // and an engine no program reaches is none either.
+        assert!(!engine(false, true, "cbc-aes-sun8i-ce"));
+        assert!(!engine(true, false, "cbc-aes-sun8i-ce"));
+    }
+
+    #[test]
+    fn the_probe_names_the_driver_where_the_kernel_has_the_sockets() {
+        let found = probe();
+        assert_eq!(found.cbc_driver.is_some(), found.cbc, "{found:?}");
+        assert!(!found.cbc || found.af_alg);
+    }
     /// Where the kernel has AF_ALG and CBC, the socket's AES is AES
     /// (NIST SP 800-38A, F.2.1).
     #[test]

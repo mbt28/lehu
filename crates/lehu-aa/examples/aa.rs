@@ -3,8 +3,10 @@
 //! Wired Android Auto on the board without the rest of LEHU: switches the
 //! phone that is plugged in, runs the session, logs what it reports and
 //! counts the video and audio, until Ctrl-C. `aa` alone offers what the
-//! CPU carries best, `aa chacha` ChaCha20-Poly1305 alone, `aa aes` AES-GCM
-//! first.
+//! hardware carries best, `aa chacha` ChaCha20-Poly1305 alone, `aa aes`
+//! AES-GCM first, `aa engine` the AES-CBC suites by the kernel first and
+//! ChaCha20 after them, `aa engine-only` those suites alone: whether a
+//! phone takes one of them at all is seen with that ("aa: tls up").
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,8 +47,20 @@ fn main() {
     lehu_core::log::init(settings.system.log_level);
     let paths = lehu_core::cpu::Paths::detect();
     let mut config = lehu_aa::Config::from_settings(&settings);
-    config.suites = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths.aes);
-    println!("{paths}; offering {:?}", config.suites);
+    if std::env::args().any(|a| a == "engine") {
+        settings.android_auto.cipher = lehu_core::settings::Cipher::Engine;
+    }
+    let wanted = if std::env::args().any(|a| a == "engine-only") {
+        lehu_aa::tls::Suites::EngineOnly
+    } else {
+        lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths)
+    };
+    let (suites, why) = wanted.ready();
+    if let Some(why) = why {
+        println!("the kernel's AES is not used: {why}");
+    }
+    config.suites = suites;
+    println!("{paths}; offering {}", suites.words());
     let wake = Arc::new(lehu_core::poll::Wake::new().expect("eventfd"));
     let video = Arc::new(Queue::new(8));
     let recycle = Arc::new(Queue::new(8));

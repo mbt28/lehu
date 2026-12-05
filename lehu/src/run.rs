@@ -181,7 +181,12 @@ fn log_audio_libraries(float_unit: bool) {
 
 /// Run until SIGTERM or SIGINT, or until the screens ask to restart or
 /// power down.
-pub fn run(loaded: Loaded, features: Features, paths: Paths) -> Exit {
+pub fn run(
+    loaded: Loaded,
+    features: Features,
+    paths: Paths,
+    kernel: &lehu_core::kcrypto::Report,
+) -> Exit {
     let Loaded {
         settings,
         mut user,
@@ -195,7 +200,7 @@ pub fn run(loaded: Loaded, features: Features, paths: Paths) -> Exit {
         std::env::consts::ARCH
     );
     log::info!("paths: {paths}");
-    log::info!("kernel crypto: {}", lehu_core::kcrypto::probe());
+    log::info!("kernel crypto: {kernel}");
     log_audio_libraries(features.fpu && !lehu_core::cpu::Build::this().soft_float);
     match user.create_if_missing() {
         Ok(true) => log::info!("settings: made {}", user.path().display()),
