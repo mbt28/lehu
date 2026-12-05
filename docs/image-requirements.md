@@ -86,12 +86,20 @@ image's to build:
 - **OpenSSL** with its assembly (not `no-asm`): it carries ChaCha20 and
   AES-GCM by the CPU's instructions where there are any, found by itself.
 - **The SoC's crypto engine** (optional; T113, D1s), for Android Auto's
-  TLS. All of the following, or LEHU offers ChaCha20 as before and says
-  in its log which part was missing:
+  TLS. Measured on a D1s with kernel 6.18 (December 2026), it is not
+  worth building in: the kernel gives a program's socket synchronous
+  drivers only, so `cbc(aes)` there is the kernel's software whatever
+  `/proc/crypto` lists, and LEHU stays on ChaCha20. With a kernel
+  changed to hand the engine out, a 1400-byte record still cost about
+  200 µs before its first byte (6 MB/s, against ChaCha20-Poly1305's
+  12 MB/s for the whole record). What the path needs, for a kernel and
+  an engine where it does pay; without all of it LEHU offers ChaCha20
+  as before and says in its log which part was missing:
   - the kernel's driver for the engine, `CONFIG_CRYPTO_DEV_SUN8I_CE` for
     the D1's, with its device tree node enabled, so that `/proc/crypto`
     lists `cbc-aes-sun8i-ce` with a higher priority than the software
-    `cbc(aes)`;
+    `cbc(aes)` and as a synchronous driver (`async : no`), or the socket
+    is not given it;
   - the sockets a program reaches it through,
     `CONFIG_CRYPTO_USER_API_SKCIPHER` (`_AEAD` and `_HASH` are not used),
     and `CONFIG_AIO`, which OpenSSL's engine reads the result with;

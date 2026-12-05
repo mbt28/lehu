@@ -70,8 +70,8 @@ pub fn probe() -> Report {
 }
 
 /// The driver a socket bound to `name` is given, by a `/proc/crypto`
-/// text: of the drivers of that name a program may have, the one of the
-/// highest priority (the first of them, among equals). The kernel says no
+/// text: of the synchronous drivers of that name a program may have, the
+/// one of the highest priority (the first of them, among equals). The kernel says no
 /// more directly which one a socket got.
 pub fn driver_of(proc_crypto: &str, name: &str) -> Option<String> {
     let mut best: Option<(i64, &str)> = None;
@@ -82,7 +82,13 @@ pub fn driver_of(proc_crypto: &str, name: &str) -> Option<String> {
                 (k.trim() == key).then(|| v.trim())
             })
         };
-        if field("name") != Some(name) || field("internal") == Some("yes") {
+        // An asynchronous driver, as a crypto engine's is, is never given
+        // to a socket: the kernel binds them to synchronous ones only
+        // (seen on 6.18, where the F133-B's engine took no request).
+        if field("name") != Some(name)
+            || field("internal") == Some("yes")
+            || field("async") == Some("yes")
+        {
             continue;
         }
         let Some(driver) = field("driver") else {
@@ -116,6 +122,10 @@ impl fmt::Display for Report {
         }
         match &self.cbc_driver {
             Some(driver) if self.engine_cbc() => write!(f, "; cbc(aes) is {driver}, an engine's"),
+            Some(driver) if !self.engines.is_empty() => write!(
+                f,
+                "; cbc(aes) is {driver}, software: a program is not given the engine's"
+            ),
             Some(driver) => write!(f, "; cbc(aes) is {driver}, software"),
             None => Ok(()),
         }
@@ -503,6 +513,16 @@ type         : skcipher
             Some("ecb-aes-neonbs")
         );
         assert_eq!(driver_of(BOTH, "gcm(aes)"), None);
+        // An engine's asynchronous driver is passed over, whatever its
+        // priority: the socket gets the software under it.
+        let asynchronous = BOTH.replace(
+            "driver       : cbc-aes-sun8i-ce\npriority     : 400",
+            "driver       : cbc-aes-sun8i-ce\npriority     : 400\nasync        : yes",
+        );
+        assert_eq!(
+            driver_of(&asynchronous, "cbc(aes)").as_deref(),
+            Some("cbc(aes-generic)")
+        );
         assert_eq!(driver_of("", "cbc(aes)"), None);
         let engine = |cbc: bool, af_alg: bool, driver: &str| {
             Report {

@@ -97,7 +97,10 @@ same ABI, and their float code is software.
   (`ECDHE-RSA-AES128-SHA` and its kin), so those are what is offered
   first where one is found: `lehu_core::kcrypto` binds `cbc(aes)` and
   reads from `/proc/crypto` which driver answers, and only a driver
-  that is not the kernel's software counts. OpenSSL's own `afalg`
+  that is not the kernel's software counts. An asynchronous driver is
+  passed over there, as the kernel passes it over for a socket: that is
+  every engine's driver on the boards tried, so in practice the path is
+  taken nowhere today and ChaCha20 is what such a board offers. OpenSSL's own `afalg`
   engine then does the carrying (`lehu_aa::afalg`): it is made the
   process's default for AES-CBC, checked against a known answer, and
   left alone if it does not load, in which case the offer is ChaCha20

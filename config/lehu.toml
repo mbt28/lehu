@@ -108,11 +108,12 @@ max-unacked = 16
 # is offered, and the log says which ("aa: tls up").
 #   "auto"      by the hardware. AES-GCM first, ChaCha20 still offered,
 #               where the CPU has AES and carry-less multiply instructions
-#               (a Raspberry Pi 5). Where it has not, but the kernel has a
-#               crypto engine's AES behind its sockets (a T113 or a D1s
-#               with the sun8i-ce driver) and OpenSSL its afalg engine: the
-#               AES-CBC suites first, their AES by that engine, then
-#               ChaCha20. ChaCha20-Poly1305 alone otherwise (F1C200s),
+#               (a Raspberry Pi 5). Where it has not, but the kernel gives
+#               a program's socket a crypto engine's AES and OpenSSL has
+#               its afalg engine: the AES-CBC suites first, their AES by
+#               that engine, then ChaCha20 (no board tried does: a D1s's
+#               kernel keeps its sun8i-ce from programs).
+#               ChaCha20-Poly1305 alone otherwise (F1C200s, D1s),
 #               since AES-GCM in software costs four times as much. A
 #               build with the cargo feature no-hw-crypto offers ChaCha20
 #               alone everywhere.
