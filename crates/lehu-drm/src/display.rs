@@ -868,6 +868,16 @@ impl Display {
             {
                 continue;
             }
+            // A cursor that is one colour's absence and not alpha, on the
+            // video plane's own hardware layer (the F133's, which says so
+            // with this property): it cannot show while the video plane
+            // is on, and ours never goes off. Left alone.
+            if find_prop(&card, p, "TRANSPARENT_RGB").is_some() {
+                log::info!(
+                    "{path}: the cursor plane shares the video plane's layer: no pointer, no marker on it"
+                );
+                continue;
+            }
             if let Ok(props) = plane_props(&card, p) {
                 cursor = Some((u32::from(p), props));
                 break;

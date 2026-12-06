@@ -42,7 +42,10 @@ packaging in [packaging/](../packaging) sets all of this up.
   only (600 × 1160 at the top left for `rotate = 90`, the map's part
   beside the side panel). The map's marker and the mouse pointer are
   drawn turned for a sprite or cursor plane where there is one; without,
-  the marker is drawn into the map and there is no mouse pointer. A
+  the marker is drawn into the map and there is no mouse pointer. The
+  cursor plane must blend by alpha and show together with the video
+  plane; one that cannot, marked by the driver with a `TRANSPARENT_RGB`
+  property (the F133's, on the video plane's own layer), is not used. A
   plane for the screens that takes only YUV is not turned.
 - The panel's physical size, which the phones' densities go by: the
   display should report it (`width-mm` and `height-mm` on the panel's
