@@ -37,6 +37,8 @@ const RESTART_AFTER_MS: u64 = 2000;
 /// A phone's USB node may still be root's for a moment after it appears,
 /// until udev gives it to our group; given up after this.
 const USB_WAIT_MS: u64 = 5000;
+/// How often a cable whose node is not ours yet is looked at again.
+const USB_RETRY_MS: u64 = 200;
 /// The system clock is left alone within this of the phone's.
 const CLOCK_SLACK_MS: i64 = 2000;
 /// A decoder that gave up is started again at most this often.
@@ -1622,6 +1624,10 @@ impl Driver {
                 .filter(|&t| t != 0),
             self.question.as_ref().map(|p| p.until),
             self.note.as_ref().map(|n| n.1),
+            // A waiting cable is looked at again soon: nothing else
+            // wakes the driver when udev hands its node over.
+            self.usb_wait
+                .map(|(_, until)| (now + USB_RETRY_MS).min(until)),
         ]
         .into_iter()
         .flatten()
@@ -2568,6 +2574,12 @@ mod tests {
         assert_eq!(stops.load(Ordering::SeqCst), 0);
         assert!(d.active());
         assert_eq!(d.usb_wait.map(|(dev, _)| dev), Some(phone));
+        // The driver asks for a turn soon by itself: nothing else wakes
+        // it when udev hands the node over.
+        assert!(
+            d.next_due()
+                .is_some_and(|wait| wait <= Duration::from_millis(USB_RETRY_MS))
+        );
         // Still not ours a turn later: nothing changes.
         d.drain();
         assert_eq!(stops.load(Ordering::SeqCst), 0);
