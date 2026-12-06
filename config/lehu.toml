@@ -211,7 +211,11 @@ rendering-buffer = 5
 # The last pictures shown stay with the display, each a buffer of the
 # decoder's pool: 3 is safe on Allwinner's display engine, which says a
 # flip is done a frame early. 2 saves a buffer where the pool is short
-# (2.9 MB at 1600 x 600 turned), at the risk of a torn frame now and then.
+# (1.5 MB at 1600 x 600), at the risk of a torn frame now and then. 1 holds
+# the picture on the panel and, until the display says its flip is done,
+# the one it replaced: a buffer less again, and only for a display whose
+# flip events come when the flip happens (the F133's, from LEHU OS's
+# kernel patch 0024 on), or every other picture tears.
 held-pictures = 3
 
 [camera]

@@ -261,6 +261,11 @@ impl Decoder {
     /// pending.
     pub fn on_flip(&self) {
         let mut p = self.shared.presenter();
+        // Under the presenter's lock no picture is being shown: if every
+        // flip is done, the last one shown is the one on the panel.
+        if crate::present::Screen::settled(&*self.shared.display) {
+            p.flipped(None);
+        }
         if p.has_pending() {
             p.retry(&*self.shared.display, None, &self.shared.counts);
         }

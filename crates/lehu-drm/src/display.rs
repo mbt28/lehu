@@ -499,6 +499,10 @@ pub struct Display {
     ui_pitch: u32,
     /// Frames of the phone's video presented so far; read lock-free.
     video_frames: AtomicU32,
+    /// Commits that asked for a flip event, and the events read: equal
+    /// when every one of them has reached the panel (`flips_settled`).
+    flips_asked: AtomicU32,
+    flips_seen: AtomicU32,
     state: Mutex<State>,
     /// LEHU_SHOT_DIR in the environment: a folder where, whenever a file
     /// `take` appears in it, the next canvas shown is written out with the
@@ -1082,6 +1086,8 @@ impl Display {
             map_cursor,
             ui_pitch,
             video_frames: AtomicU32::new(0),
+            flips_asked: AtomicU32::new(0),
+            flips_seen: AtomicU32::new(0),
             shot_dir: std::env::var_os("LEHU_SHOT_DIR").map(std::path::PathBuf::from),
             state: Mutex::new(State {
                 request: Request::new(),
@@ -1227,7 +1233,11 @@ impl Display {
             return Err(io::Error::other("atomic request too large"));
         }
         let (objects, counts, props, values) = st.request.parts();
-        drm_ffi::mode::atomic_commit(self.card.as_fd(), flags, objects, counts, props, values)
+        drm_ffi::mode::atomic_commit(self.card.as_fd(), flags, objects, counts, props, values)?;
+        if flags & drm_ffi::DRM_MODE_PAGE_FLIP_EVENT != 0 {
+            self.flips_asked.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// The connector, CRTC and mode, if they are not set yet; the flags the
@@ -1747,9 +1757,22 @@ impl Display {
     /// call, a completed flip is the moment to try again.
     pub fn handle_events(&self) -> u32 {
         match self.card.receive_events() {
-            Ok(events) => events.filter(|e| matches!(e, Event::PageFlip(_))).count() as u32,
+            Ok(events) => {
+                let n = events.filter(|e| matches!(e, Event::PageFlip(_))).count() as u32;
+                self.flips_seen.fetch_add(n, Ordering::Relaxed);
+                n
+            }
             Err(_) => 0,
         }
+    }
+
+    /// Every commit that asked for a flip event has had it: what the
+    /// last of them shows is on the panel, and what it replaced is not.
+    /// Only as true as the driver's events: one that says a flip is done
+    /// a frame early (Allwinner's first display engine) makes this early
+    /// too.
+    pub fn flips_settled(&self) -> bool {
+        self.flips_asked.load(Ordering::Relaxed) == self.flips_seen.load(Ordering::Relaxed)
     }
 }
 

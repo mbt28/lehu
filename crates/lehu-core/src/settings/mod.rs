@@ -342,7 +342,9 @@ pub struct Decode {
     pub fast: bool,
     pub rendering_buffer: u32,
     /// How many shown pictures stay with the display before their buffer
-    /// goes back to the decoder: 3, or 2 where memory is short.
+    /// goes back to the decoder: 3, or 2 where memory is short; 1, the
+    /// one on the panel alone once its flip is done, where the display's
+    /// flip events can be trusted.
     pub held_pictures: u32,
 }
 

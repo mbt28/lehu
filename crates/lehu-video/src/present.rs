@@ -36,11 +36,20 @@ const _: () = assert!(SLOTS == HELD + 1, "three held and one pending");
 /// Where a picture can be shown: the display, or a test double.
 pub trait Screen {
     fn show(&self, frame: &Frame) -> Show;
+    /// The last picture shown is on the panel: every flip asked for is
+    /// done.
+    fn settled(&self) -> bool {
+        false
+    }
 }
 
 impl Screen for Display {
     fn show(&self, frame: &Frame) -> Show {
         self.show_video(frame)
+    }
+
+    fn settled(&self) -> bool {
+        self.flips_settled()
     }
 }
 
@@ -61,8 +70,13 @@ pub struct Presenter {
     /// The last shown pictures, in order; `ring_next` is the oldest.
     ring: [Option<usize>; HELD],
     ring_next: usize,
-    /// How much of the ring is in use, 2 or 3.
+    /// How much of the ring is in use, 2 or 3; or 1, with `leaving`.
     held: usize,
+    /// Holding one (`held` 1): the picture the one on the plane replaced.
+    /// It goes back when the display says the flip is done (`flipped`),
+    /// or when the next picture is taken, which a display only does after
+    /// that flip: never more than the two a ring of two holds.
+    leaving: Option<usize>,
     pending: Option<usize>,
 }
 
@@ -77,14 +91,17 @@ impl Presenter {
         Self::holding(HELD)
     }
 
-    /// Keeping the last `held` shown pictures, 2 or 3 (`decode.held-pictures`).
+    /// Keeping the last `held` shown pictures, 2 or 3; or 1, the picture
+    /// on the plane and, until its flip is done, the one it replaced
+    /// (`decode.held-pictures`).
     pub fn holding(held: usize) -> Self {
         Self {
             slots: [None; SLOTS],
             stale: [false; SLOTS],
             ring: [None; HELD],
             ring_next: 0,
-            held: held.clamp(2, HELD),
+            held: held.clamp(1, HELD),
+            leaving: None,
             pending: None,
         }
     }
@@ -100,6 +117,11 @@ impl Presenter {
     /// The oldest held picture goes back to the decoder: now, or when the
     /// decode thread next settles.
     fn evict(&mut self, slots: Option<&mut dyn Slots>) {
+        if self.held == 1 {
+            // Never the one on the plane.
+            self.flipped(slots);
+            return;
+        }
         if let Some(old) = self.ring[self.ring_next].take() {
             match slots {
                 Some(s) => {
@@ -111,8 +133,39 @@ impl Presenter {
         }
     }
 
+    /// A slot goes back to the decoder: now, or when the decode thread
+    /// next settles.
+    fn give_back(&mut self, slot: usize, slots: Option<&mut dyn Slots>) {
+        match slots {
+            Some(s) => {
+                s.release(slot);
+                self.slots[slot] = None;
+            }
+            None => self.stale[slot] = true,
+        }
+    }
+
+    /// The display's flips are all done (`Screen::settled`): holding one,
+    /// the picture the shown one replaced has left the panel and goes
+    /// back. Any thread, as `retry`.
+    pub fn flipped(&mut self, slots: Option<&mut dyn Slots>) {
+        if let Some(old) = self.leaving.take() {
+            self.give_back(old, slots);
+        }
+    }
+
     /// `slot` joins the ring of shown pictures.
     fn shown(&mut self, slot: usize, slots: Option<&mut dyn Slots>, counts: &Counts) {
+        if self.held == 1 {
+            // The display took this one, so the flip before it is done:
+            // what that one replaced has left the panel.
+            if let Some(old) = self.leaving.take() {
+                self.give_back(old, slots);
+            }
+            self.leaving = self.ring[0].replace(slot);
+            counts.shown.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.evict(slots);
         self.ring[self.ring_next] = Some(slot);
         self.ring_next = (self.ring_next + 1) % self.held;
@@ -213,6 +266,7 @@ impl Presenter {
         }
         self.ring = [None; HELD];
         self.ring_next = 0;
+        self.leaving = None;
         self.pending = None;
     }
 }
@@ -394,6 +448,35 @@ mod tests {
         p.present(frame(9), &screen, &mut slots, &counts);
         assert!(slots.held[0]);
         assert_eq!(slots.held_count(), HELD);
+    }
+
+    #[test]
+    fn holding_one_gives_the_replaced_picture_back_at_the_flip() {
+        let screen = Script::new(&[Show::Shown]);
+        let mut slots = Fake::default();
+        let counts = Counts::default();
+        let mut p = Presenter::holding(1);
+        p.present(frame(1), &screen, &mut slots, &counts);
+        p.present(frame(2), &screen, &mut slots, &counts);
+        // The second is on its way to the panel: the first is still held.
+        assert_eq!(slots.held_count(), 2);
+        // Its flip is done: only the one on the panel stays.
+        p.flipped(Some(&mut slots));
+        assert_eq!(slots.held_count(), 1);
+        p.flipped(Some(&mut slots));
+        assert_eq!(slots.held_count(), 1);
+        // No flip seen in time: the next picture's taking says as much,
+        // and never more than two are held.
+        p.present(frame(3), &screen, &mut slots, &counts);
+        assert_eq!(slots.held_count(), 2);
+        p.present(frame(4), &screen, &mut slots, &counts);
+        assert_eq!(slots.held_count(), 2);
+        // From another thread the slot goes back at the next settle.
+        p.flipped(None);
+        assert_eq!(slots.held_count(), 2);
+        p.settle(&mut slots);
+        assert_eq!(slots.held_count(), 1);
+        assert_eq!(counts.shown.load(Ordering::Relaxed), 4);
     }
 
     #[test]
