@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use drm::buffer::{DrmFourcc, DrmModifier, Handle as GemHandle, PlanarBuffer};
 use drm::control::{
@@ -427,6 +427,11 @@ struct State {
     /// marker, over the UI too. Its picture, made when first shown.
     pointer: Option<CursorAt>,
     pointer_buf: Option<Dumb>,
+    /// The pointer plane has not been told the pointer's latest place.
+    pointer_dirty: bool,
+    /// When a picture last went to the video plane: while they come, the
+    /// pointer rides with them and takes no vblank of its own.
+    video_commit_at: Option<Instant>,
     warned: Warned,
 }
 
@@ -439,6 +444,10 @@ struct CursorAt {
     x: i32,
     y: i32,
 }
+
+/// How long after a picture went to the video plane the pointer still
+/// waits for the next to carry it: two frames of the slowest video.
+const POINTER_RIDES: Duration = Duration::from_millis(70);
 
 /// The cursor plane's smallest side, in pixels; 64 where the driver says
 /// it takes that (`cursor_max`). The F1C200s's pattern memory holds 16
@@ -473,6 +482,11 @@ pub struct Display {
     /// The cursor plane, above all the others (the map's marker, when
     /// there is one): its id and properties. None with LEHU_MAP_CURSOR=0.
     cursor_plane: Option<(u32, PlaneProps)>,
+    /// A plane for the mouse pointer alone, where the driver pairs one
+    /// with the UI's (`PAIRED_PLANE`: the F133's): it blends over the
+    /// video and must never overlap the UI's window, where the screens
+    /// draw the pointer themselves. The cursor plane is not used then.
+    pointer_plane: Option<(u32, PlaneProps)>,
     /// The largest square the cursor takes: 32 or 64.
     cursor_max: u32,
     /// The screens are drawn turned in the panel's frame (`rotated`):
@@ -500,6 +514,19 @@ fn find_prop(card: &Card, handle: impl ResourceHandle, name: &str) -> Option<pro
         card.get_property(id)
             .is_ok_and(|info| info.name().to_bytes() == name.as_bytes())
     })
+}
+
+/// The value `handle`'s property `name` holds; None without one.
+fn prop_value(card: &Card, handle: impl ResourceHandle, name: &str) -> Option<u64> {
+    let set = card.get_properties(handle).ok()?;
+    let (ids, values) = set.as_props_and_values();
+    ids.iter()
+        .zip(values)
+        .find(|(id, _)| {
+            card.get_property(**id)
+                .is_ok_and(|info| info.name().to_bytes() == name.as_bytes())
+        })
+        .map(|(_, v)| *v)
 }
 
 fn prop(card: &Card, handle: impl ResourceHandle, name: &'static str) -> Result<u32, Error> {
@@ -581,6 +608,58 @@ fn plane_type(card: &Card, plane: plane::Handle) -> Option<PlaneType> {
     [PlaneType::Overlay, PlaneType::Primary, PlaneType::Cursor]
         .into_iter()
         .find(|t| *t as u64 == value)
+}
+
+/// The part of the pointer's square at `a` a plane that may not overlap
+/// the UI's window `ui` shows, on a `width` x `height` panel: what is on
+/// the panel and beside the window, the largest such rectangle. In the
+/// square (x, y, width, height) and on the panel (x, y); None when the
+/// window has all of it, or the panel none.
+fn pointer_part(
+    a: CursorAt,
+    width: u32,
+    height: u32,
+    ui: Option<Rect>,
+) -> Option<([u32; 4], [u32; 2])> {
+    let size = i64::from(a.size);
+    let (ax, ay) = (i64::from(a.x), i64::from(a.y));
+    let (x0, y0) = (ax.max(0), ay.max(0));
+    let (x1, y1) = (
+        (ax + size).min(i64::from(width)),
+        (ay + size).min(i64::from(height)),
+    );
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let mut best = (x0, y0, x1, y1);
+    if let Some(r) = ui {
+        let (rx0, ry0) = (i64::from(r.x0), i64::from(r.y0));
+        let (rx1, ry1) = (i64::from(r.x1), i64::from(r.y1));
+        if rx0 < x1 && rx1 > x0 && ry0 < y1 && ry1 > y0 {
+            // Left of the window, right of it, above, below.
+            let strips = [
+                (x0, y0, x1.min(rx0), y1),
+                (x0.max(rx1), y0, x1, y1),
+                (x0, y0, x1, y1.min(ry0)),
+                (x0, y0.max(ry1), x1, y1),
+            ];
+            let area = |s: &(i64, i64, i64, i64)| (s.2 - s.0).max(0) * (s.3 - s.1).max(0);
+            best = *strips.iter().max_by_key(|s| area(s))?;
+            if area(&best) == 0 {
+                return None;
+            }
+        }
+    }
+    let (x0, y0, x1, y1) = best;
+    Some((
+        [
+            (x0 - ax) as u32,
+            (y0 - ay) as u32,
+            (x1 - x0) as u32,
+            (y1 - y0) as u32,
+        ],
+        [x0 as u32, y0 as u32],
+    ))
 }
 
 /// The cursor at `a` shows on a `width` x `height` panel: some of it on
@@ -835,6 +914,7 @@ impl Display {
         };
         // The sprite plane: another overlay that takes ARGB8888.
         let mut sprite = None;
+        let mut pointer_plane = None;
         for p in card
             .plane_handles()
             .map_err(|e| Error::Io("GETPLANERESOURCES", e))?
@@ -846,6 +926,18 @@ impl Display {
                 || plane_type(&card, p) != Some(PlaneType::Overlay)
                 || !pi.formats().contains(&(DrmFourcc::Argb8888 as u32))
             {
+                continue;
+            }
+            // Paired with the UI's plane: it cannot overlap the UI's
+            // window, so it is no sprite. The mouse pointer's, over the
+            // video, when it is our UI plane it is paired with.
+            if let Some(with) = prop_value(&card, p, "PAIRED_PLANE") {
+                if pointer_plane.is_none()
+                    && ui.is_some_and(|(u, _)| u64::from(u32::from(u)) == with)
+                    && let Ok(props) = plane_props(&card, p)
+                {
+                    pointer_plane = Some((u32::from(p), props));
+                }
                 continue;
             }
             if let Ok(props) = plane_props(&card, p) {
@@ -882,6 +974,12 @@ impl Display {
                 cursor = Some((u32::from(p), props));
                 break;
             }
+        }
+        if let Some((id, _)) = pointer_plane {
+            log::info!(
+                "{path}: plane {id} is paired with the screens': the mouse pointer's, over the video"
+            );
+            cursor = None;
         }
         let map_cursor = !std::env::var("LEHU_MAP_CURSOR").is_ok_and(|v| v == "0");
         if cursor.is_some() && !map_cursor {
@@ -978,6 +1076,7 @@ impl Display {
             ui_plane,
             sprite_plane: sprite,
             cursor_plane: cursor,
+            pointer_plane,
             cursor_max,
             rotate: Rotate::None,
             map_cursor,
@@ -1002,6 +1101,8 @@ impl Display {
                 cursor_refused: false,
                 pointer: None,
                 pointer_buf: None,
+                pointer_dirty: false,
+                video_commit_at: None,
                 warned: Warned::default(),
             }),
         })
@@ -1508,7 +1609,8 @@ impl Display {
             self.add_sprite_off(&mut st.request);
         }
         st.cursor_want = None;
-        let cursor_fb = self.add_cursor(st, None);
+        let ui = st.band.shown();
+        let cursor_fb = self.add_cursor(st, ui);
         self.add_plane_full(
             &mut st.request,
             self.video_plane,
@@ -1549,6 +1651,7 @@ impl Display {
         st.modeset_done = true;
         st.sprite_on = false;
         st.cursor_fb = cursor_fb;
+        st.video_commit_at = Some(Instant::now());
         // Only the phone's frames say "video is flowing".
         if !camera {
             self.video_frames.fetch_add(1, Ordering::Relaxed);
@@ -1819,6 +1922,28 @@ impl Display {
         self.has_video()
     }
 
+    /// A mouse pointer can show: on the cursor plane, or on a plane of
+    /// its own over the video with the screens drawing it over themselves.
+    pub fn has_pointer(&self) -> bool {
+        self.cursor_plane.is_some() || self.pointer_plane.is_some()
+    }
+
+    /// The pointer's plane shows it beside the screens' window only: the
+    /// screens draw the pointer where they are (`pointer_picture`).
+    pub fn pointer_in_screens(&self) -> bool {
+        self.pointer_plane.is_some()
+    }
+
+    /// The pointer's picture, upright: its side, the tip's place in it,
+    /// and its pixels, R G B A with the alpha multiplied in.
+    pub fn pointer_picture() -> (u32, (i32, i32), Vec<u8>) {
+        let size = crate::pointer::SIZE;
+        let mut px = vec![0u8; (size * size * 4) as usize];
+        // Greys: B G R A and R G B A are the same bytes.
+        crate::pointer::draw(&mut px, size as usize * 4, Rotate::None);
+        (size, crate::pointer::HOT, px)
+    }
+
     /// The map's marker may use the cursor plane: there is one, the driver
     /// has not refused it, and LEHU_MAP_CURSOR=0 does not keep it off.
     pub fn has_cursor(&self) -> bool {
@@ -1831,13 +1956,14 @@ impl Display {
     /// is pending, else carried by the next commit; false then: call again
     /// a moment later, so it lands while the panel is still.
     pub fn set_pointer(&self, at: Option<(i32, i32)>) -> bool {
-        if self.cursor_plane.is_none() {
+        if !self.has_pointer() {
             return true;
         }
         let mut st = self.lock();
         if st.cursor_refused || !st.modeset_done {
             return true;
         }
+        let was = st.pointer;
         st.pointer = match at {
             Some((x, y)) => match self.pointer_fb(&mut st) {
                 Some(fb) => {
@@ -1850,6 +1976,22 @@ impl Display {
             },
             None => None,
         };
+        if self.pointer_plane.is_some() {
+            if st.pointer != was {
+                st.pointer_dirty = true;
+            }
+            if !st.pointer_dirty {
+                return true;
+            }
+            // Pictures are coming: the next takes the pointer along, and
+            // none of them waits a vblank behind a commit of its own.
+            if st
+                .video_commit_at
+                .is_some_and(|t| t.elapsed() < POINTER_RIDES)
+            {
+                return false;
+            }
+        }
         let ui = st.band.shown();
         st.request.clear();
         let cursor_fb = self.add_cursor(&mut st, ui);
@@ -1862,7 +2004,10 @@ impl Display {
                 st.cursor_fb = cursor_fb;
                 true
             }
-            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => false,
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                st.pointer_dirty = true;
+                false
+            }
             Err(e) => {
                 log::warn!("the pointer's commit failed: {e}");
                 true
@@ -1940,6 +2085,9 @@ impl Display {
     /// request; the framebuffer it then holds (0: off). Nothing is added
     /// when it stays off.
     fn add_cursor(&self, st: &mut State, ui: Option<Rect>) -> u32 {
+        if let Some((id, p)) = &self.pointer_plane {
+            return self.add_pointer(st, ui, *id, p);
+        }
         let Some((id, p)) = &self.cursor_plane else {
             return 0;
         };
@@ -1971,6 +2119,39 @@ impl Display {
                 if st.cursor_fb != 0 {
                     req.add(*id, p.fb, 0);
                     req.add(*id, p.crtc, 0);
+                }
+                0
+            }
+        }
+    }
+
+    /// The pointer's own plane as the pointer and the UI window `ui` (as
+    /// this commit leaves it) have it, in the request: the part of the
+    /// pointer beside the window, or off. The framebuffer it then holds.
+    fn add_pointer(&self, st: &mut State, ui: Option<Rect>, id: u32, p: &PlaneProps) -> u32 {
+        st.pointer_dirty = false;
+        let part = st
+            .pointer
+            .and_then(|a| Some((a, pointer_part(a, self.width, self.height, ui)?)));
+        let req = &mut st.request;
+        match part {
+            Some((a, ([sx, sy, w, h], [x, y]))) => {
+                req.add(id, p.fb, u64::from(a.fb));
+                req.add(id, p.crtc, u64::from(self.crtc));
+                req.add(id, p.src_x, u64::from(sx) << 16);
+                req.add(id, p.src_y, u64::from(sy) << 16);
+                req.add(id, p.src_w, u64::from(w) << 16);
+                req.add(id, p.src_h, u64::from(h) << 16);
+                req.add(id, p.crtc_x, u64::from(x));
+                req.add(id, p.crtc_y, u64::from(y));
+                req.add(id, p.crtc_w, u64::from(w));
+                req.add(id, p.crtc_h, u64::from(h));
+                a.fb
+            }
+            None => {
+                if st.cursor_fb != 0 {
+                    req.add(id, p.fb, 0);
+                    req.add(id, p.crtc, 0);
                 }
                 0
             }
@@ -2063,7 +2244,8 @@ impl Display {
         if st.sprite_on {
             self.add_sprite_off(&mut st.request);
         }
-        let cursor_fb = self.add_cursor(&mut st, None);
+        let ui = st.band.shown();
+        let cursor_fb = self.add_cursor(&mut st, ui);
         if self.commit(&mut st, 0).is_ok() {
             st.sprite_on = false;
             st.cursor_fb = cursor_fb;
@@ -2196,6 +2378,7 @@ impl Display {
                 Ok(()) => {
                     st.sprite_on = sprite_on;
                     st.cursor_fb = cursor_fb;
+                    st.video_commit_at = Some(Instant::now());
                     if let Some(dir) = &self.shot_dir
                         && std::fs::remove_file(dir.join("take")).is_ok()
                         && let Err(e) = self.write_shot(dir, &st, canvas, src, shot_sprite)
@@ -2338,6 +2521,63 @@ impl Drop for Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointers_plane_shows_what_is_beside_the_screens_window() {
+        let at = |x, y| CursorAt {
+            fb: 1,
+            size: 32,
+            x,
+            y,
+        };
+        let ui = Some(Rect {
+            x0: 0,
+            y0: 100,
+            x1: 600,
+            y1: 400,
+        });
+        // Clear of the window: all of it; off the panel's edge: cut.
+        assert_eq!(
+            pointer_part(at(10, 20), 600, 1600, ui),
+            Some(([0, 0, 32, 32], [10, 20]))
+        );
+        assert_eq!(
+            pointer_part(at(-8, 20), 600, 1600, ui),
+            Some(([8, 0, 24, 32], [0, 20]))
+        );
+        assert_eq!(
+            pointer_part(at(590, 1590), 600, 1600, None),
+            Some(([0, 0, 10, 10], [590, 1590]))
+        );
+        assert_eq!(pointer_part(at(600, 0), 600, 1600, None), None);
+        // Across the window's edge: the rows above it, or below; touching
+        // is not overlapping.
+        assert_eq!(
+            pointer_part(at(10, 90), 600, 1600, ui),
+            Some(([0, 0, 32, 10], [10, 90]))
+        );
+        assert_eq!(
+            pointer_part(at(10, 380), 600, 1600, ui),
+            Some(([0, 20, 32, 12], [10, 400]))
+        );
+        assert_eq!(
+            pointer_part(at(10, 68), 600, 1600, ui),
+            Some(([0, 0, 32, 32], [10, 68]))
+        );
+        // Inside it: the screens have the pointer.
+        assert_eq!(pointer_part(at(10, 200), 600, 1600, ui), None);
+        // At the window's corner: the larger strip.
+        let corner = Some(Rect {
+            x0: 100,
+            y0: 100,
+            x1: 600,
+            y1: 400,
+        });
+        assert_eq!(
+            pointer_part(at(90, 80), 600, 1600, corner),
+            Some(([0, 0, 32, 20], [90, 80]))
+        );
+    }
 
     #[test]
     fn a_display_is_shared_between_threads() {

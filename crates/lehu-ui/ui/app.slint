@@ -67,6 +67,10 @@ export struct DestRow {
 export global Bridge {
     // app -> UI
     in property <bool> night;                 // the night palette
+    in property <bool> pointer-on;            // the mouse pointer, drawn by the screens over themselves
+    in property <int> pointer-x;              // its picture's top left, pixels
+    in property <int> pointer-y;
+    in property <image> pointer-image;
     in property <string> clock;               // "14:32"; empty while the time is not known
     in property <bool> session-waiting;       // backgrounded session behind the UI
     in property <string> phone-title;         // its protocol: "CarPlay"
@@ -4490,4 +4494,13 @@ export component AppWindow inherits Window {
     if Bridge.prompt-kind == 0 && Bridge.editing >= 0: Editor {}
     // Over everything, including dialogs; display only (no input).
     if Bridge.volume-bar: VolumeBarView {}
+    // The mouse pointer, where the display leaves it to the screens: the
+    // last thing drawn, and nothing a touch can land on.
+    if Bridge.pointer-on: Image {
+        x: Bridge.pointer-x * 1px;
+        y: Bridge.pointer-y * 1px;
+        width: self.source.width * 1px;
+        height: self.source.height * 1px;
+        source: Bridge.pointer-image;
+    }
 }

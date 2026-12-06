@@ -32,8 +32,8 @@ use slint::platform::software_renderer::{
 };
 use slint::platform::{Key, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{
-    ComponentHandle, LogicalPosition, ModelRc, PhysicalPosition, PhysicalSize, SharedString,
-    VecModel,
+    ComponentHandle, Image, LogicalPosition, ModelRc, PhysicalPosition, PhysicalSize, Rgba8Pixel,
+    SharedPixelBuffer, SharedString, VecModel,
 };
 use toml::Value;
 
@@ -261,6 +261,10 @@ pub struct Osd<H: Host> {
     actions: Actions,
     /// The keys of one tick, copied out of the shared queue.
     keys: [KeyEvent; KEY_QUEUE],
+    /// The mouse pointer the screens draw over themselves: where it
+    /// points, and its tip's place in its picture.
+    pointer: Option<(i32, i32)>,
+    pointer_hot: (i32, i32),
     st: State<H>,
 }
 
@@ -1234,6 +1238,8 @@ impl<H: Host> Osd<H> {
             buffer: vec![Rgb565Pixel::default(); pixels],
             fresh: false,
             frame_retry: None,
+            pointer: None,
+            pointer_hot: (0, 0),
             stride,
             lines,
             rotate,
@@ -1247,6 +1253,35 @@ impl<H: Host> Osd<H> {
     /// The input side, for the touch and key threads.
     pub fn input(&self) -> Input {
         self.input.clone()
+    }
+
+    /// The mouse pointer's picture, for a display that leaves the pointer
+    /// to the screens where they show: a square `size` a side, R G B A
+    /// with the alpha multiplied in, its tip at `hot`.
+    pub fn pointer_picture(&mut self, size: u32, hot: (i32, i32), pixels: &[u8]) {
+        if pixels.len() != (size * size * 4) as usize {
+            return;
+        }
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixels, size, size);
+        self.pointer_hot = hot;
+        self.ui
+            .global::<Bridge<'_>>()
+            .set_pointer_image(Image::from_rgba8_premultiplied(buffer));
+    }
+
+    /// The mouse pointer points at (`x`, `y`) of the screens, or does not
+    /// show. Drawn with the screens, so it is seen wherever they are.
+    pub fn set_pointer(&mut self, at: Option<(i32, i32)>) {
+        if self.pointer == at {
+            return;
+        }
+        self.pointer = at;
+        let bridge = self.ui.global::<Bridge<'_>>();
+        if let Some((x, y)) = at {
+            bridge.set_pointer_x(x - self.pointer_hot.0);
+            bridge.set_pointer_y(y - self.pointer_hot.1);
+        }
+        bridge.set_pointer_on(at.is_some());
     }
 
     /// The touch point, in display pixels (see [`Input::pointer`]).

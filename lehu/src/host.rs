@@ -2142,7 +2142,7 @@ impl Host for AppHost {
     }
 
     fn mouse_available(&self) -> bool {
-        self.map_cursor_available()
+        self.map_display.as_ref().is_some_and(|d| d.has_pointer())
     }
 
     fn map_offered(&self) -> bool {

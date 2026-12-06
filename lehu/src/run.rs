@@ -279,7 +279,7 @@ pub fn run(
     if rotate != lehu_core::rotate::Rotate::None {
         lehu_video::h264_only();
     }
-    let has_pointer = display.as_ref().is_some_and(|d| d.has_cursor_plane());
+    let has_pointer = display.as_ref().is_some_and(|d| d.has_pointer());
     input_config.mouse &= has_pointer;
     let mut camera_key = settings.camera.key;
     // The audio runs for the program's lifetime, shared by the screens and
@@ -406,8 +406,16 @@ pub fn run(
     // the loop looked this turn: it looks again at once, not at whatever
     // wakes it next.
     let mut again = false;
-    // The mouse pointer on the cursor plane.
+    // The mouse pointer on the cursor plane, or on a plane of its own
+    // beside the screens' window, with the screens drawing it over
+    // themselves.
     let mut pointer = crate::pointer::Pointer::default();
+    if let (Some((osd, _)), Some(d)) = (&mut screens, &display)
+        && d.pointer_in_screens()
+    {
+        let (size, hot, pixels) = Display::pointer_picture();
+        osd.pointer_picture(size, hot, &pixels);
+    }
 
     log::info!("running");
     let mut exit = Exit::Done(ExitCode::SUCCESS);
@@ -635,6 +643,10 @@ pub fn run(
                 let mouse = &osd.host().settings().mouse;
                 let (enabled, autohide) = (mouse.enabled && has_pointer, mouse.autohide);
                 pointer.tick(d, enabled, autohide, lehu_core::clock::now_ms());
+                // Over the screens' own window they draw it themselves.
+                if d.pointer_in_screens() {
+                    osd.set_pointer(pointer.place());
+                }
             }
             osd.host_mut().set_pointer_shown(pointer.shown());
             osd.host_mut().map_tick();

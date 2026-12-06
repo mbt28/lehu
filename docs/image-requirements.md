@@ -45,7 +45,13 @@ packaging in [packaging/](../packaging) sets all of this up.
   the marker is drawn into the map and there is no mouse pointer. The
   cursor plane must blend by alpha and show together with the video
   plane; one that cannot, marked by the driver with a `TRANSPARENT_RGB`
-  property (the F133's, on the video plane's own layer), is not used. A
+  property (the F133's, on the video plane's own layer), is not used.
+  Instead of a cursor plane the driver may pair an overlay plane with
+  the screens' plane (an immutable `PAIRED_PLANE` property holding that
+  plane's id; ARGB8888, blended over the video, never overlapping the
+  screens' window): the pointer goes on it beside the screens' window,
+  cropped at the window's edge, and the screens draw it over
+  themselves. A
   plane for the screens that takes only YUV is not turned.
 - The panel's physical size, which the phones' densities go by: the
   display should report it (`width-mm` and `height-mm` on the panel's
