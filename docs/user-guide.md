@@ -116,8 +116,10 @@ it. When you come back to a page, the ring is on the row you left.
 keyboard's touchpad, moves a pointer over the screens and the phone's
 picture. The left button touches where it points, so a drag drags. The
 right button is Back. The wheel and its click stay the knob's. The pointer
-is shown on the display's hardware cursor, so the rows appear only where
-the display has one. With Mouse off, or without a hardware cursor, a mouse
+is shown by the display's hardware: on its cursor, or, where the display
+has a layer for it over the picture instead, on that layer, with LEHU's
+own screens drawing it where they are. The rows appear only where the
+display has one of the two. With Mouse off, or without either, a mouse
 is a knob with two keys: the wheel turns, its click and the left button
 press, the right button is Back. With **Hide pointer** on, the pointer goes after 3
 seconds without a move and comes back with the next. While the pointer
