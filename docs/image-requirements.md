@@ -36,6 +36,12 @@ packaging in [packaging/](../packaging) sets all of this up.
   screens lie (0..1599 by 0..599) is taken as it comes. `touch.swap-xy`
   and `touch.invert-*` apply first, for anything else. The phone's picture is asked for at the turned size and shown on
   the video plane as it comes: turning that plane is the system's part.
+  Where the SoC has a rotation unit (the `sun8i-rotate` V4L2 device) and
+  `decode.held-pictures = 1`, LEHU asks the decoder for its pictures
+  unturned (ffmpeg's v4l2-request device option `rotate = 0`) and turns
+  each with the unit: the decoder then keeps only the stream's references
+  and one, and the screen two turned pictures. An ffmpeg without the
+  option, or a decoder that turns anyway, is used as before.
   The map is drawn turned as the screens are, on the video plane, which
   must take an NV12 buffer of the panel's own way round (600 wide for a
   600 × 1600 mode) and, on a wide panel, show it on a part of the panel

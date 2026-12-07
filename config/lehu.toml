@@ -215,7 +215,10 @@ rendering-buffer = 5
 # the picture on the panel and, until the display says its flip is done,
 # the one it replaced: a buffer less again, and only for a display whose
 # flip events come when the flip happens (the F133's, from LEHU OS's
-# kernel patch 0024 on), or every other picture tears.
+# kernel patch 0024 on), or every other picture tears. With 1, a panel on
+# its side and a rotation unit in the SoC, the unit turns the pictures and
+# not the decoder: two turned pictures for the screen, and the decoder's
+# pool is the stream's references and one.
 held-pictures = 3
 
 [camera]

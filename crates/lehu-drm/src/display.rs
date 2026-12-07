@@ -4,10 +4,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -503,6 +503,13 @@ pub struct Display {
     /// when every one of them has reached the panel (`flips_settled`).
     flips_asked: AtomicU32,
     flips_seen: AtomicU32,
+    /// The CRTC's `OUT_FENCE_PTR`, where the driver has it, and whether
+    /// commits ask for the fence (`want_flip_fences`).
+    out_fence: Option<u32>,
+    fences: AtomicBool,
+    /// The fence of the last commit that asked for a flip event: it
+    /// signals when that commit is on the panel. None before the first.
+    flip_fence: Mutex<Option<OwnedFd>>,
     state: Mutex<State>,
     /// LEHU_SHOT_DIR in the environment: a folder where, whenever a file
     /// `take` appears in it, the next canvas shown is written out with the
@@ -1017,6 +1024,7 @@ impl Display {
             }
             None => None,
         };
+        let out_fence = find_prop(&card, crtc, "OUT_FENCE_PTR").map(u32::from);
         let crtc_mode = prop(&card, crtc, "MODE_ID")?;
         let crtc_active = prop(&card, crtc, "ACTIVE")?;
         let conn_crtc = prop(&card, connector, "CRTC_ID")?;
@@ -1088,6 +1096,9 @@ impl Display {
             video_frames: AtomicU32::new(0),
             flips_asked: AtomicU32::new(0),
             flips_seen: AtomicU32::new(0),
+            out_fence,
+            fences: AtomicBool::new(false),
+            flip_fence: Mutex::new(None),
             shot_dir: std::env::var_os("LEHU_SHOT_DIR").map(std::path::PathBuf::from),
             state: Mutex::new(State {
                 request: Request::new(),
@@ -1229,13 +1240,31 @@ impl Display {
     }
 
     fn commit(&self, st: &mut State, flags: u32) -> io::Result<()> {
+        let event = flags & drm_ffi::DRM_MODE_PAGE_FLIP_EVENT != 0;
+        // The kernel writes the fence's descriptor here before the ioctl
+        // returns; -1 when the commit is refused.
+        let mut fence: i32 = -1;
+        let fenced = match self.out_fence {
+            Some(prop) if event && self.fences.load(Ordering::Relaxed) => {
+                st.request
+                    .add(self.crtc, prop, std::ptr::from_mut(&mut fence) as u64);
+                true
+            }
+            _ => false,
+        };
         if st.request.overflowed() {
             return Err(io::Error::other("atomic request too large"));
         }
         let (objects, counts, props, values) = st.request.parts();
         drm_ffi::mode::atomic_commit(self.card.as_fd(), flags, objects, counts, props, values)?;
-        if flags & drm_ffi::DRM_MODE_PAGE_FLIP_EVENT != 0 {
+        if event {
             self.flips_asked.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a descriptor the kernel just made for us, ours alone.
+            let fence = (fenced && fence >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fence) });
+            *self
+                .flip_fence
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = fence;
         }
         Ok(())
     }
@@ -1766,13 +1795,39 @@ impl Display {
         }
     }
 
-    /// Every commit that asked for a flip event has had it: what the
-    /// last of them shows is on the panel, and what it replaced is not.
-    /// Only as true as the driver's events: one that says a flip is done
-    /// a frame early (Allwinner's first display engine) makes this early
-    /// too.
+    /// From now on every commit that asks for a flip event also asks for
+    /// its fence, where the driver gives one: `flips_settled` is then
+    /// true on any thread the moment the commit is on the panel, whether
+    /// or not the events have been read yet (`handle_events`, the main
+    /// loop's).
+    pub fn want_flip_fences(&self) {
+        self.fences.store(true, Ordering::Relaxed);
+    }
+
+    /// Every commit that asked for a flip event has had it, or the fence
+    /// of the last of them has signalled: what that one shows is on the
+    /// panel, and what it replaced is not.
+    ///
+    /// Only as true as the driver: one that says a flip is done a frame
+    /// early (Allwinner's first display engine) makes this early too.
     pub fn flips_settled(&self) -> bool {
-        self.flips_asked.load(Ordering::Relaxed) == self.flips_seen.load(Ordering::Relaxed)
+        if self.flips_asked.load(Ordering::Relaxed) == self.flips_seen.load(Ordering::Relaxed) {
+            return true;
+        }
+        let fence = self
+            .flip_fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(fd) = fence.as_ref() else {
+            return false;
+        };
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd of ours, no waiting.
+        unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLIN != 0 }
     }
 }
 

@@ -86,6 +86,7 @@ mod real {
             hevc: c_int,
             low_delay: c_int,
             fast: c_int,
+            unturned: c_int,
             err: *mut c_char,
             err_len: usize,
         ) -> *mut Dec;
@@ -164,7 +165,14 @@ mod real {
     }
 
     impl Raw {
-        pub fn open(hevc: bool, low_delay: bool, fast: bool) -> Result<Self, String> {
+        /// `unturned` asks a decoder that turns its pictures for a panel
+        /// on its side to leave them as the stream has them.
+        pub fn open(
+            hevc: bool,
+            low_delay: bool,
+            fast: bool,
+            unturned: bool,
+        ) -> Result<Self, String> {
             let mut err = [0 as c_char; 128];
             // SAFETY: err is a writable buffer of the length given.
             let d = unsafe {
@@ -172,6 +180,7 @@ mod real {
                     c_int::from(hevc),
                     c_int::from(low_delay),
                     c_int::from(fast),
+                    c_int::from(unturned),
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -257,7 +266,12 @@ mod stub {
     pub struct Raw(());
 
     impl Raw {
-        pub fn open(_hevc: bool, _low_delay: bool, _fast: bool) -> Result<Self, String> {
+        pub fn open(
+            _hevc: bool,
+            _low_delay: bool,
+            _fast: bool,
+            _unturned: bool,
+        ) -> Result<Self, String> {
             Err("built without ffmpeg".to_string())
         }
 

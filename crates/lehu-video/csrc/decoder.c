@@ -133,7 +133,8 @@ void lehu_dec_close(struct lehu_dec *d)
 }
 
 /* Opens the decoder; `err` (at least 64 bytes) says why when it fails. */
-struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, char *err, size_t err_len)
+struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, int unturned, char *err,
+			       size_t err_len)
 {
 	const char *why = "out of memory";
 	struct lehu_dec *d = av_mallocz(sizeof(*d));
@@ -155,7 +156,16 @@ struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, char *err, siz
 	enum AVHWDeviceType type = av_hwdevice_find_type_by_name("v4l2request");
 	if (type == AV_HWDEVICE_TYPE_NONE)
 		type = AV_HWDEVICE_TYPE_DRM;
-	if (av_hwdevice_ctx_create(&d->hwdev, type, NULL, NULL, 0) < 0) {
+	/* A decoder that turns its pictures itself (cedrus for a panel on
+	 * its side) is asked to leave them: something else turns them. An
+	 * ffmpeg that does not know the option ignores it, and the pictures
+	 * come turned as before. */
+	AVDictionary *opts = NULL;
+	if (unturned)
+		av_dict_set(&opts, "rotate", "0", 0);
+	int made = av_hwdevice_ctx_create(&d->hwdev, type, NULL, opts, 0);
+	av_dict_free(&opts);
+	if (made < 0) {
 		why = "no v4l2-request hwdevice";
 		goto fail;
 	}

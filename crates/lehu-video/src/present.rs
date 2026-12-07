@@ -110,6 +110,15 @@ impl Presenter {
         self.pending.is_some()
     }
 
+    /// How many pictures are held, and whether one waits for the plane
+    /// and one for its flip: for the log.
+    pub fn holding_now(&self) -> (usize, bool, bool) {
+        let n = (0..SLOTS)
+            .filter(|&i| self.slots[i].is_some() && !self.stale[i])
+            .count();
+        (n, self.pending.is_some(), self.leaving.is_some())
+    }
+
     /// A picture is held that the next flip, or the one it waits for,
     /// frees: one waiting for the plane, or the one the shown picture
     /// replaced. Decoding the next picture now takes a buffer more than
@@ -181,7 +190,7 @@ impl Presenter {
     }
 
     /// The pending picture never reached the screen: it is superseded.
-    fn drop_pending(&mut self, slots: &mut dyn Slots, counts: &Counts) {
+    pub(crate) fn drop_pending(&mut self, slots: &mut dyn Slots, counts: &Counts) {
         if let Some(p) = self.pending.take() {
             slots.release(p);
             self.slots[p] = None;
