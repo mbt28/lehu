@@ -485,6 +485,7 @@ impl Worker {
             // The one just taken counts towards the depth seen.
             let depth = self.shared.input.len().saturating_add(1);
             self.reporter.window.depth_max = self.reporter.window.depth_max.max(depth as u32);
+            self.reporter.window.depth_sum += depth as u32;
             self.reporter.window.input += 1;
             self.shared.input_count.fetch_add(1, Ordering::Relaxed);
             self.shared
@@ -710,8 +711,14 @@ impl Worker {
                 shared.counts.superseded.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            let waited = waiting.elapsed();
+            let turning = Instant::now();
             match t.turn(&frame) {
-                Ok(turned) => frame = turned,
+                Ok(turned) => {
+                    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+                    window.turned(us(waited), us(turning.elapsed()));
+                    frame = turned;
+                }
                 Err(e) => {
                     if !std::mem::replace(turn_failed, true) {
                         log::warn!("video: a picture could not be turned: {e}");
