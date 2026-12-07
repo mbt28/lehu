@@ -28,6 +28,12 @@ use crate::ffi::{SLOTS, Slots};
 const DRIVER: &[u8] = b"sun8i-rotate";
 /// The turned pictures kept: the one on the panel and the next.
 pub const TURNED: usize = 2;
+/// The decoder's pictures the unit knows at a time: each keeps its place
+/// in the unit's queue, so its buffer is mapped for the unit once and
+/// not at every turn (a mapping walks the whole picture's cache lines).
+/// More than a stream's references and one; a ninth takes the
+/// place of the one longest unused.
+const SOURCES: u32 = 8;
 /// A turn takes 2 to 4 ms; one that takes this long has failed.
 const TURN_WAIT: Duration = Duration::from_millis(100);
 /// How long after a failed set-up the next is tried.
@@ -239,6 +245,10 @@ pub struct Turner {
     slots: [Option<usize>; SLOTS],
     /// The buffer of the picture in hand, until a slot holds it.
     current: Option<usize>,
+    /// The decoder's dma-bufs by their place in the unit's queue, and the
+    /// place the next unknown one takes.
+    sources: Vec<i32>,
+    next_source: usize,
     /// When a set-up failed: it is not tried again at once.
     failed_at: Option<Instant>,
 }
@@ -263,6 +273,8 @@ impl Turner {
             out: zeroed(),
             slots: [None; SLOTS],
             current: None,
+            sources: Vec::new(),
+            next_source: 0,
             failed_at: None,
         };
         if let Some((width, height)) = picture {
@@ -330,6 +342,8 @@ impl Turner {
         }
         self.stream(false);
         self.turned.clear();
+        self.sources.clear();
+        self.next_source = 0;
         let _ = self.request(OUTPUT, MEMORY_DMABUF, 0);
         let _ = self.request(CAPTURE, MEMORY_MMAP, 0);
         self.forget();
@@ -387,7 +401,12 @@ impl Turner {
                 out.width, out.height, out.bytesperline, layout.rows, layout.width
             )));
         }
-        self.request(OUTPUT, MEMORY_DMABUF, 1)?;
+        let places = self.request(OUTPUT, MEMORY_DMABUF, SOURCES)?;
+        if places == 0 {
+            return Err(io::Error::other("the rotation unit takes no picture"));
+        }
+        self.sources = vec![-1; places as usize];
+        self.next_source = 0;
         let made = self.request(CAPTURE, MEMORY_MMAP, TURNED as u32)?;
         // Marked set up from here, so a failure below frees the buffers.
         self.layout = Some(layout);
@@ -418,6 +437,20 @@ impl Turner {
             TURNED
         );
         Ok(())
+    }
+
+    /// The place of a decoder's dma-buf in the unit's queue: its own from
+    /// the last time, or the next in turn.
+    fn place_of(&mut self, fd: i32) -> usize {
+        if let Some(place) = self.sources.iter().position(|&s| s == fd) {
+            return place;
+        }
+        let place = self.next_source % self.sources.len().max(1);
+        self.next_source = place + 1;
+        if let Some(s) = self.sources.get_mut(place) {
+            *s = fd;
+        }
+        place
     }
 
     fn queue(&self, kind: u32, memory: u32, index: u32, fd: i32, used: u32) -> io::Result<()> {
@@ -475,7 +508,8 @@ impl Turner {
             .ok_or_else(|| io::Error::other("no turned picture is free"))?;
         let used = layout.pitch * layout.rows * 3 / 2;
         self.queue(CAPTURE, MEMORY_MMAP, buffer as u32, -1, 0)?;
-        self.queue(OUTPUT, MEMORY_DMABUF, 0, luma.fd, used)?;
+        let place = self.place_of(luma.fd);
+        self.queue(OUTPUT, MEMORY_DMABUF, place as u32, luma.fd, used)?;
         let mut poll = libc::pollfd {
             fd: self.file.as_raw_fd(),
             events: libc::POLLIN,
@@ -590,6 +624,29 @@ mod tests {
     }
 
     #[test]
+    fn a_decoders_picture_keeps_its_place_in_the_queue() {
+        let Some(file) = File::open("/dev/null").ok() else {
+            return;
+        };
+        let mut t = Turner {
+            file,
+            rotate: Rotate::Right,
+            layout: None,
+            turned: Vec::new(),
+            out: zeroed(),
+            slots: [None; SLOTS],
+            current: None,
+            sources: vec![-1; 3],
+            next_source: 0,
+            failed_at: None,
+        };
+        assert_eq!([t.place_of(40), t.place_of(41), t.place_of(40)], [0, 1, 0]);
+        assert_eq!([t.place_of(42), t.place_of(43), t.place_of(41)], [2, 0, 1]);
+        // 40 lost its place to 43.
+        assert_eq!(t.place_of(40), 1);
+    }
+
+    #[test]
     fn a_slot_holds_the_picture_in_hand_and_frees_it() {
         let Some(file) = File::open("/dev/null").ok() else {
             return;
@@ -602,6 +659,8 @@ mod tests {
             out: zeroed(),
             slots: [None; SLOTS],
             current: Some(1),
+            sources: Vec::new(),
+            next_source: 0,
             failed_at: None,
         };
         assert!(t.in_use(1));
