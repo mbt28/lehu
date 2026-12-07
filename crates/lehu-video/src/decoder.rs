@@ -48,6 +48,10 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// a safety net under the main loop's `on_flip`: a flip event the loop was
 /// late to drain must not leave the last frame of a burst stuck.
 const PENDING_WAIT: Duration = Duration::from_millis(50);
+/// How long, and how often, a picture's decoding waits for the screen
+/// (`wait_for_the_screen`): a frame at 50 Hz and a bit.
+const SCREEN_WAIT: Duration = Duration::from_millis(3);
+const SCREEN_WAITS: u32 = 8;
 
 #[derive(Debug)]
 pub enum Error {
@@ -235,6 +239,7 @@ impl Decoder {
             superseded_at_line: 0,
             failures: 0,
             refs_said: false,
+            wait_for_screen: options.held == 1,
         };
         let thread = std::thread::Builder::new()
             .name("video-decode".into())
@@ -342,6 +347,8 @@ struct Worker {
     failures: u32,
     /// The stream's reference count has been logged.
     refs_said: bool,
+    /// Holding one shown picture: decoding waits for the screen's flips.
+    wait_for_screen: bool,
 }
 
 impl Worker {
@@ -485,6 +492,7 @@ impl Worker {
             return true;
         }
 
+        self.wait_for_the_screen();
         let ok = if self.prefix.is_empty() {
             let data = unit.padded();
             self.decode(data)
@@ -501,6 +509,35 @@ impl Worker {
         };
         self.recycle(unit);
         ok
+    }
+
+    /// Before a picture is decoded, holding one shown picture: while the
+    /// flip of the last one shown is not done, or a picture waits for the
+    /// plane, the next takes a buffer the pool may not have yet, and a
+    /// pool never gives one back before the session ends. That flip is at
+    /// most a frame away: it is waited for, a little longer than a frame
+    /// at most. A stream slower than the screen never waits here.
+    fn wait_for_the_screen(&mut self) {
+        if !self.wait_for_screen {
+            return;
+        }
+        for _ in 0..SCREEN_WAITS {
+            {
+                let mut p = self.shared.presenter();
+                let mut slots = Releaser(&mut self.raw);
+                if crate::present::Screen::settled(&*self.shared.display) {
+                    p.flipped(Some(&mut slots));
+                }
+                if p.has_pending() {
+                    p.retry(&*self.shared.display, Some(&mut slots), &self.shared.counts);
+                }
+                p.settle(&mut slots);
+                if !p.owes_a_flip() {
+                    return;
+                }
+            }
+            std::thread::sleep(SCREEN_WAIT);
+        }
     }
 
     /// Feed one padded access unit. False when the decoder gave up.

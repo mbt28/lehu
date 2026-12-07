@@ -110,6 +110,14 @@ impl Presenter {
         self.pending.is_some()
     }
 
+    /// A picture is held that the next flip, or the one it waits for,
+    /// frees: one waiting for the plane, or the one the shown picture
+    /// replaced. Decoding the next picture now takes a buffer more than
+    /// decoding it after that flip.
+    pub fn owes_a_flip(&self) -> bool {
+        self.pending.is_some() || self.leaving.is_some()
+    }
+
     fn free_slot(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
     }
