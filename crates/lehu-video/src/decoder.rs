@@ -654,6 +654,8 @@ impl Worker {
     fn decode(&mut self, data: &[u8]) -> bool {
         let shared = Arc::clone(&self.shared);
         let started = Instant::now();
+        let before = Usage::now();
+        let mut slow = None;
         let mut window = self.reporter.window;
         let content = self.content;
         let limit = self.screen_limit();
@@ -664,6 +666,9 @@ impl Worker {
         let mut on_picture = |frame: &Frame, slots: &mut dyn Slots| {
             let decoded_in = started.elapsed();
             took = Some(decoded_in);
+            if decoded_in >= SLOW_DECODE {
+                slow = Some(Usage::now());
+            }
             let us = u32::try_from(decoded_in.as_micros()).unwrap_or(u32::MAX);
             window.decoded(us);
             shared.decoded.fetch_add(1, Ordering::Relaxed);
@@ -707,6 +712,22 @@ impl Worker {
             t.turn(frame, limit);
         };
         let result = self.raw.push(data, &mut on_picture);
+        if let (Some(after), Some(took)) = (slow, took) {
+            let key = data
+                .windows(5)
+                .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5);
+            log::info!(
+                "[Cedrus] slow decode {} ms: this thread ran {:.1} ms, all of LEHU's {:.1} ms, \
+                 gave the CPU up {} times, lost it {} times; {} bytes{}",
+                took.as_millis(),
+                (after.thread - before.thread) as f64 / 1e6,
+                (after.process - before.process) as f64 / 1e6,
+                after.voluntary - before.voluntary,
+                after.involuntary - before.involuntary,
+                data.len(),
+                if key { ", key picture" } else { "" }
+            );
+        }
         self.pictures = self.pictures.saturating_add(1);
         if self.decodes.len() == RECENT {
             self.decodes.pop_front();
@@ -921,6 +942,44 @@ impl Slots for Raw {
     fn hold(&mut self, _slot: usize) {}
     fn release(&mut self, slot: usize) {
         Raw::release(self, slot);
+    }
+}
+
+/// A decode this long is said in the log with where its time went.
+const SLOW_DECODE: Duration = Duration::from_millis(25);
+
+/// What the calling thread and the process have used so far.
+#[derive(Clone, Copy)]
+struct Usage {
+    /// CPU time of this thread, ns.
+    thread: u64,
+    /// CPU time of the whole process, ns.
+    process: u64,
+    voluntary: i64,
+    involuntary: i64,
+}
+
+impl Usage {
+    fn now() -> Self {
+        let clock = |id| {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a plain clock read into a local.
+            unsafe { libc::clock_gettime(id, &mut ts) };
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        // SAFETY: getrusage fills the zeroed struct it is given.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: as above; RUSAGE_THREAD is this thread's own.
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        Usage {
+            thread: clock(libc::CLOCK_THREAD_CPUTIME_ID),
+            process: clock(libc::CLOCK_PROCESS_CPUTIME_ID),
+            voluntary: ru.ru_nvcsw as i64,
+            involuntary: ru.ru_nivcsw as i64,
+        }
     }
 }
 
