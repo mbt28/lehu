@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -257,8 +257,8 @@ impl Decoder {
             shared: Arc::clone(&shared),
             raw,
             turner,
+            turning: None,
             turn_decided: false,
-            turn_failed: false,
             hevc: codec.is_hevc(),
             keyframe: options.keyframe,
             recycle: options.recycle,
@@ -367,12 +367,13 @@ impl Drop for Decoder {
 struct Worker {
     shared: Arc<Shared>,
     raw: Raw,
-    /// The rotation unit, while it is the one that turns the pictures.
+    /// The rotation unit, until the first picture says who turns.
     turner: Option<Turner>,
+    /// The thread that turns the pictures and shows them, once the first
+    /// picture came unturned.
+    turning: Option<Turning>,
     /// The first picture has said whether the decoder turned it itself.
     turn_decided: bool,
-    /// A failed turn has been logged.
-    turn_failed: bool,
     hevc: bool,
     keyframe: Option<KeyframeRequest>,
     recycle: Option<Arc<Queue<AccessUnit>>>,
@@ -411,16 +412,20 @@ impl Worker {
         // can free its pool; then the display's framebuffers, whose GEM
         // handles would otherwise keep the freed pool's memory pinned (a
         // CMA leak per rebuild, and this board's CMA fits one pool).
+        // The turning thread gives its own back as it ends.
+        let turner = match self.turning.take() {
+            Some(turning) => {
+                let turner = turning.stop();
+                self.raw.release(TURNING_SLOT);
+                turner
+            }
+            None => self.turner.take(),
+        };
         {
             let mut p = self.shared.presenter();
-            p.release_all(back(&mut self.raw, &mut self.turner));
+            p.release_all(&mut self.raw);
         }
-        let Worker {
-            shared,
-            raw,
-            turner,
-            ..
-        } = self;
+        let Worker { shared, raw, .. } = self;
         raw.close();
         shared.display.flush_video();
         // After the display let go of them: the turned pictures' memory.
@@ -444,7 +449,8 @@ impl Worker {
 
     fn run_loop(&mut self) {
         loop {
-            let pending = self.shared.presenter().has_pending();
+            // With a turning thread the screen is that thread's.
+            let pending = self.turning.is_none() && self.shared.presenter().has_pending();
             let wait = if pending { PENDING_WAIT } else { IDLE_WAIT };
             let unit = self.shared.input.pop_wait(wait);
             if !self.active() {
@@ -459,18 +465,17 @@ impl Worker {
                 log::info!("video: the input queue was closed; stopping the decoder");
                 return;
             }
-            {
+            if self.turning.is_none() {
                 let mut p = self.shared.presenter();
-                let slots = back(&mut self.raw, &mut self.turner);
                 if pending {
                     p.retry(
                         &*self.shared.display,
-                        Some(&mut *slots),
+                        Some(&mut self.raw),
                         &self.shared.counts,
                     );
                 }
                 // Slots a main-thread retry freed go back now.
-                p.settle(slots);
+                p.settle(&mut self.raw);
             }
             let shown = self.shared.counts.shown.load(Ordering::Relaxed);
             let superseded = self.shared.counts.superseded.load(Ordering::Relaxed);
@@ -607,14 +612,14 @@ impl Worker {
     /// would leave it behind for good).
     fn wait_for_the_screen(&mut self) {
         // Turned by the rotation unit, a picture's decoding takes nothing
-        // from the screen: the wait is for the turn, in `decode`.
-        if !self.wait_for_screen || (self.turner.is_some() && self.turn_decided) {
+        // from the screen: the wait is the turning thread's.
+        if !self.wait_for_screen || self.turning.is_some() {
             return;
         }
         let mut limit = self.screen_limit();
         let started = Instant::now();
         loop {
-            if !make_room(&self.shared, back(&mut self.raw, &mut self.turner)) {
+            if !make_room(&self.shared, &mut self.raw) {
                 return;
             }
             if self.shared.presenter().has_pending() {
@@ -653,8 +658,8 @@ impl Worker {
         let content = self.content;
         let limit = self.screen_limit();
         let turner = &mut self.turner;
+        let turning = &mut self.turning;
         let turn_decided = &mut self.turn_decided;
-        let turn_failed = &mut self.turn_failed;
         let mut took = None;
         let mut on_picture = |frame: &Frame, slots: &mut dyn Slots| {
             let decoded_in = started.elapsed();
@@ -663,8 +668,9 @@ impl Worker {
             window.decoded(us);
             shared.decoded.fetch_add(1, Ordering::Relaxed);
             let mut frame = *frame;
-            let rotation = shared.display.rotation();
-            if !std::mem::replace(turn_decided, true) && turner.is_some() {
+            if !std::mem::replace(turn_decided, true)
+                && let Some(t) = turner.take()
+            {
                 // A decoder that was not told, or does not listen, turns
                 // its pictures itself: they come taller than wide.
                 let v = frame.visible();
@@ -672,64 +678,33 @@ impl Worker {
                     Some(c) => (v.width, v.height) == c.picture,
                     None => v.width >= v.height,
                 };
-                if !unturned {
+                if unturned {
+                    match Turning::start(Arc::clone(&shared), t, content) {
+                        Ok(t) => *turning = Some(t),
+                        Err(e) => log::error!("video: no thread to turn the pictures: {e}"),
+                    }
+                } else {
                     log::info!("video: the decoder turns its pictures itself");
-                    *turner = None;
                 }
             }
-            let Some(t) = turner.as_mut() else {
+            let Some(t) = turning.as_mut() else {
                 if let Some(c) = &content {
-                    frame.crop = c.crop(&frame, rotation);
+                    frame.crop = c.crop(&frame, shared.display.rotation());
                 }
                 shared
                     .presenter()
                     .present(frame, &*shared.display, slots, &shared.counts);
                 return;
             };
-            // A turned picture is free once the flip away from it is
-            // done: at most a frame, waited for as far as the stream
-            // leaves time. Past that the picture is not shown, which
-            // costs the decoder nothing: its own copy is the reference.
-            let waiting = Instant::now();
-            loop {
-                make_room(&shared, &mut *t);
-                if t.ready() {
-                    break;
-                }
-                let left = limit.saturating_sub(waiting.elapsed());
-                if left.is_zero() {
-                    break;
-                }
-                std::thread::sleep(SCREEN_WAIT.min(left));
+            // The picture before this one is turned by now, all but
+            // always: its turn began a decode ago. This one is kept as
+            // the decoder has it while the unit reads it, and the
+            // decoder goes on to the next meanwhile.
+            if let Some((waited, turned)) = t.collect() {
+                window.turned(waited, turned);
             }
-            let mut p = shared.presenter();
-            if !t.ready() {
-                // One waiting for the plane is older than this one.
-                p.drop_pending(&mut *t, &shared.counts);
-            }
-            if !t.ready() {
-                shared.counts.superseded.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let waited = waiting.elapsed();
-            let turning = Instant::now();
-            match t.turn(&frame) {
-                Ok(turned) => {
-                    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
-                    window.turned(us(waited), us(turning.elapsed()));
-                    frame = turned;
-                }
-                Err(e) => {
-                    if !std::mem::replace(turn_failed, true) {
-                        log::warn!("video: a picture could not be turned: {e}");
-                    }
-                    return;
-                }
-            }
-            if let Some(c) = &content {
-                frame.crop = c.crop(&frame, rotation);
-            }
-            p.present(frame, &*shared.display, &mut *t, &shared.counts);
+            slots.hold(TURNING_SLOT);
+            t.turn(frame, limit);
         };
         let result = self.raw.push(data, &mut on_picture);
         self.pictures = self.pictures.saturating_add(1);
@@ -792,13 +767,137 @@ impl Worker {
     }
 }
 
-/// Who gives a slot's picture back: the rotation unit when it makes the
-/// screen's pictures, else the decoder.
-fn back<'a>(raw: &'a mut Raw, turner: &'a mut Option<Turner>) -> &'a mut dyn Slots {
-    match turner {
-        Some(t) => t,
-        None => raw,
+/// The decoder's slot that keeps the picture the unit is turning.
+const TURNING_SLOT: usize = 0;
+/// How long a picture's turn is waited for at the next picture: longer
+/// than the turning thread waits for the screen and the unit together.
+const COLLECT_WAIT: Duration = Duration::from_millis(300);
+
+/// The thread that turns the decoder's pictures and shows them, one at a
+/// time, while the decoder decodes the next: the rotation unit and the
+/// decoder are two machines. The turned pictures and the presenter's
+/// slots, which name them, are this thread's alone.
+struct Turning {
+    jobs: mpsc::Sender<(Frame, Duration)>,
+    /// A picture's turn is over: what it waited for the screen and what
+    /// the turn took, in microseconds, when it was turned.
+    done: mpsc::Receiver<Option<(u32, u32)>>,
+    thread: JoinHandle<Turner>,
+    /// A picture is with the thread.
+    out: bool,
+}
+
+impl Turning {
+    fn start(shared: Arc<Shared>, turner: Turner, content: Option<Content>) -> io::Result<Turning> {
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("video-turn".into())
+            .spawn(move || turn_pictures(&shared, turner, content, &jobs_rx, &done_tx))?;
+        Ok(Turning {
+            jobs,
+            done,
+            thread,
+            out: false,
+        })
     }
+
+    /// Hand a picture over. It must stay as it is until `collect`.
+    fn turn(&mut self, frame: Frame, limit: Duration) {
+        self.out = self.jobs.send((frame, limit)).is_ok();
+    }
+
+    /// Wait out the turn of the picture handed over, if one is out.
+    fn collect(&mut self) -> Option<(u32, u32)> {
+        if !std::mem::replace(&mut self.out, false) {
+            return None;
+        }
+        self.done.recv_timeout(COLLECT_WAIT).ok().flatten()
+    }
+
+    /// End the thread: it gives the presenter's pictures back and hands
+    /// the unit over, to be closed after the display's framebuffers.
+    fn stop(self) -> Option<Turner> {
+        drop(self.jobs);
+        self.thread.join().ok()
+    }
+}
+
+fn turn_pictures(
+    shared: &Shared,
+    mut turner: Turner,
+    content: Option<Content>,
+    jobs: &mpsc::Receiver<(Frame, Duration)>,
+    done: &mpsc::Sender<Option<(u32, u32)>>,
+) -> Turner {
+    let mut failed = false;
+    loop {
+        let owes = shared.presenter().owes_a_flip();
+        let wait = if owes { PENDING_WAIT } else { IDLE_WAIT };
+        match jobs.recv_timeout(wait) {
+            Ok((frame, limit)) => {
+                let times = turn_one(shared, &mut turner, content.as_ref(), frame, limit);
+                if let Err(e) = &times
+                    && !std::mem::replace(&mut failed, true)
+                {
+                    log::warn!("video: a picture could not be turned: {e}");
+                }
+                let _ = done.send(times.ok().flatten());
+            }
+            // Nothing to turn: what the screen is done with comes back.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                make_room(shared, &mut turner);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    shared.presenter().release_all(&mut turner);
+    turner
+}
+
+/// Turn one picture and show it. Ok(None) when the screen had no turned
+/// picture free for it in time: it is not shown, which costs the decoder
+/// nothing, its own copy being the reference.
+fn turn_one(
+    shared: &Shared,
+    t: &mut Turner,
+    content: Option<&Content>,
+    frame: Frame,
+    limit: Duration,
+) -> io::Result<Option<(u32, u32)>> {
+    // A turned picture is free once the flip away from it is done: at
+    // most a frame, waited for as far as the stream leaves time.
+    let waiting = Instant::now();
+    loop {
+        make_room(shared, &mut *t);
+        if t.ready() {
+            break;
+        }
+        let left = limit.saturating_sub(waiting.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(SCREEN_WAIT.min(left));
+    }
+    let mut p = shared.presenter();
+    if !t.ready() {
+        // One waiting for the plane is older than this one.
+        p.drop_pending(&mut *t, &shared.counts);
+    }
+    if !t.ready() {
+        shared.counts.superseded.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    }
+    let waited = waiting.elapsed();
+    let turning = Instant::now();
+    let mut turned = t.turn(&frame)?;
+    let took = turning.elapsed();
+    if let Some(c) = content {
+        turned.crop = c.crop(&turned, shared.display.rotation());
+    }
+    p.present(turned, &*shared.display, &mut *t, &shared.counts);
+    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+    Ok(Some((us(waited), us(took))))
 }
 
 /// Take what the screen is done with: the picture a finished flip
