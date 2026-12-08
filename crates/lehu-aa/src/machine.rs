@@ -178,6 +178,9 @@ impl Fatal {
 struct ChannelState {
     open: bool,
     session: i32,
+    /// Media acknowledgements the outbox had no room for: the phone
+    /// counts them, so they are sent late and never left out.
+    owed: u32,
 }
 
 /// Nanoseconds of the monotonic clock, the timestamps the phone is given
@@ -374,12 +377,19 @@ impl Machine {
     // --- Sending ---
 
     fn send_raw(&mut self, channel: u8, class: Class, msg_id: u16, body: &[u8]) {
+        if !self.queue(channel, class, msg_id, body) {
+            log::warn!("aa: outbox full, message {msg_id:#06x} dropped");
+        }
+    }
+
+    /// Into the outbox; false when it is full (or the body too long).
+    fn queue(&mut self, channel: u8, class: Class, msg_id: u16, body: &[u8]) -> bool {
         if body.len() > OUT_BODY {
             log::error!(
                 "aa: message {msg_id:#06x} of {} bytes does not fit",
                 body.len()
             );
-            return;
+            return true;
         }
         let mut m = OutMsg {
             channel,
@@ -389,9 +399,7 @@ impl Machine {
             body: [0; OUT_BODY],
         };
         m.body[..body.len()].copy_from_slice(body);
-        if !self.outbox.push_discard(Work::Msg(m)) {
-            log::warn!("aa: outbox full, message {msg_id:#06x} dropped");
-        }
+        self.outbox.push_discard(Work::Msg(m))
     }
 
     fn send(&mut self, channel: u8, class: Class, msg_id: u16, m: &impl prost::Message) {
@@ -712,6 +720,7 @@ impl Machine {
                     .map(|s| s.session_id)
                     .unwrap_or(0);
                 self.channels[slot].session = session;
+                self.channels[slot].owed = 0;
                 log::info!("aa: media start on channel {ch} (session {session})");
                 match ch {
                     CH_VIDEO => {
@@ -725,6 +734,7 @@ impl Machine {
             MSG_MEDIA_STOP => {
                 log::info!("aa: media stop on channel {ch}");
                 self.channels[slot].session = -1;
+                self.channels[slot].owed = 0;
                 match ch {
                     CH_VIDEO => {
                         if self.phase == Phase::Live {
@@ -791,16 +801,36 @@ impl Machine {
         None
     }
 
+    /// One more media message of the channel to acknowledge.
     fn ack(&mut self, ch: u8) {
-        let session = self.channels[usize::from(ch) % CH_COUNT].session;
-        self.send_signal(
-            ch,
-            MSG_MEDIA_ACK,
-            &proto::MediaAck {
-                session_id: session,
-                ack: Some(1),
-            },
-        );
+        self.channels[usize::from(ch) % CH_COUNT].owed += 1;
+        self.settle_acks(ch);
+    }
+
+    /// Queue the channel's owed acknowledgements, as many as the outbox
+    /// takes; the rest wait for the next media message or tick.
+    fn settle_acks(&mut self, ch: u8) {
+        let slot = usize::from(ch) % CH_COUNT;
+        let mut owed = self.channels[slot].owed;
+        if owed == 0 {
+            return;
+        }
+        let mut body = [0u8; 16];
+        let ack = proto::MediaAck {
+            session_id: self.channels[slot].session,
+            ack: Some(1),
+        };
+        let Ok(n) = proto::encode_into(&ack, &mut body) else {
+            log::error!("aa: a media acknowledgement does not fit");
+            return;
+        };
+        while owed > 0 && self.queue(ch, Class::EncSignal, MSG_MEDIA_ACK, &body[..n]) {
+            owed -= 1;
+        }
+        if owed > 0 {
+            log::debug!("aa: outbox full, {owed} acknowledgements of channel {ch} wait");
+        }
+        self.channels[slot].owed = owed;
     }
 
     fn set_mic(&mut self, open: bool) {
@@ -1135,6 +1165,9 @@ impl Machine {
         }
         if self.ending {
             return;
+        }
+        for ch in 0..CH_COUNT as u8 {
+            self.settle_acks(ch);
         }
         if self.toggle_at != 0 && now >= self.toggle_at {
             self.toggle_at = 0;
@@ -1834,6 +1867,28 @@ pub(crate) mod tests {
                 vec![0x08, 0x05, 0x10, 0x01]
             )]
         );
+        // A full outbox drops no acknowledgement: what it has no room
+        // for goes with the next media message, or on the next tick.
+        let acks = |sent: Vec<Sent>| {
+            sent.iter()
+                .filter(|s| matches!(s, Sent::Msg(CH_VIDEO, _, MSG_MEDIA_ACK, _)))
+                .count()
+        };
+        for _ in 0..OUTBOX_DEPTH + 3 {
+            r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+                .unwrap();
+        }
+        assert_eq!(acks(r.sent()), OUTBOX_DEPTH);
+        r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+            .unwrap();
+        assert_eq!(acks(r.sent()), 4);
+        for _ in 0..OUTBOX_DEPTH + 2 {
+            r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+                .unwrap();
+        }
+        assert_eq!(acks(r.sent()), OUTBOX_DEPTH);
+        r.tick(1);
+        assert_eq!(acks(r.sent()), 2);
         // Parameter sets come without a timestamp and are flagged.
         let unit = r
             .phone_sends(
