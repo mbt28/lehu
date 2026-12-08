@@ -86,6 +86,7 @@ fn main() -> ExitCode {
             recycle: None,
             held,
             content: None,
+            priority: None,
         },
     ) {
         Ok(d) => d,

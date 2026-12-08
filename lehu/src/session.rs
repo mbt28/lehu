@@ -1855,6 +1855,10 @@ impl Driver {
             recycle: Some(Arc::clone(&self.ports.recycle)),
             held: self.held,
             content: self.android_content(),
+            // Android Auto's own thread has a priority to match; CarPlay's
+            // threads have none, so its decoder stays as it was.
+            priority: (self.kind() == Some(Kind::AndroidAuto))
+                .then_some(lehu_aa::session::DECODE_FIFO),
         };
         match Decoder::start(codec, display, Arc::clone(&self.ports.video), options) {
             Ok(d) => {

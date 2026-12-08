@@ -126,7 +126,22 @@ impl Gal {
             let outbox = Arc::clone(&outbox);
             thread::Builder::new()
                 .name("aa-process".into())
-                .spawn(move || process_loop(&*transport, &machine, &video, &outbox))
+                .spawn(move || {
+                    let param = libc::sched_param {
+                        sched_priority: PROCESS_FIFO,
+                    };
+                    // SAFETY: plain call on this thread's own handle; a
+                    // refusal (no RLIMIT_RTPRIO) leaves it as it was.
+                    let err = unsafe {
+                        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                    };
+                    if err == 0 {
+                        log::debug!("aa: aa-process SCHED_FIFO {PROCESS_FIFO}");
+                    } else {
+                        log::info!("aa: no realtime priority for aa-process (rtprio limit)");
+                    }
+                    process_loop(&*transport, &machine, &video, &outbox)
+                })
                 .map_err(Error::Thread)?
         };
         let writer = {
@@ -474,6 +489,16 @@ fn process_loop(
 /// waiting together go out as one, a write being a transfer on USB (a
 /// submit, a wait and a wake each) and a system call on TCP.
 const BATCH: usize = 16 * 1024;
+
+/// `SCHED_FIFO` priority of `aa-process`, when the kernel allows it: one
+/// above the video decode ([`DECODE_FIFO`]), far below the audio threads
+/// (10). The phone's sound comes through this thread; behind a decode
+/// thread with a priority of its own it came late and the music buffer ran
+/// low.
+const PROCESS_FIFO: i32 = DECODE_FIFO + 1;
+
+/// `SCHED_FIFO` priority for the video decoder of an Android Auto session.
+pub const DECODE_FIFO: i32 = 2;
 
 struct Writer<'a> {
     transport: &'a dyn Transport,

@@ -111,6 +111,11 @@ pub struct Options {
     /// Show only this part of each picture (Android Auto's content area
     /// on a panel of another shape); None: all of it.
     pub content: Option<Content>,
+    /// `SCHED_FIFO` at this priority for the decode thread and the thread
+    /// that turns its pictures, when the kernel allows it; None: normal.
+    /// On one core a large picture otherwise waits several times for the
+    /// program's other threads and takes 30 ms and more.
+    pub priority: Option<i32>,
 }
 
 /// A part of the pictures of a stream, as the phone sends them (upright).
@@ -263,6 +268,7 @@ impl Decoder {
             keyframe: options.keyframe,
             recycle: options.recycle,
             content: options.content,
+            priority: options.priority,
             // Counted from here, so frames dropped before the first pop
             // (the queue fills while the decoder opens) also resync.
             seen_drops: shared.input.drops(),
@@ -377,6 +383,7 @@ struct Worker {
     hevc: bool,
     keyframe: Option<KeyframeRequest>,
     recycle: Option<Arc<Queue<AccessUnit>>>,
+    priority: Option<i32>,
     content: Option<Content>,
     seen_drops: u32,
     /// Parameter sets waiting to go in front of the next picture, then that
@@ -407,6 +414,21 @@ impl Worker {
     }
 
     fn run(mut self) {
+        if let Some(priority) = self.priority {
+            let param = libc::sched_param {
+                sched_priority: priority,
+            };
+            // SAFETY: plain call on this thread's own handle; a refusal (no
+            // RLIMIT_RTPRIO) leaves it as it was.
+            let err = unsafe {
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+            };
+            if err == 0 {
+                log::debug!("video: decode thread SCHED_FIFO {priority}");
+            } else {
+                log::info!("video: no realtime priority for the decode thread (rtprio limit)");
+            }
+        }
         self.run_loop();
         // Teardown, in this order: the held pictures first, so the context
         // can free its pool; then the display's framebuffers, whose GEM
