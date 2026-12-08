@@ -138,15 +138,32 @@ pub fn keepalive(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
 }
 
+/// `SCHED_FIFO` priority for the video decoder of a CarPlay session: on
+/// one core a large picture otherwise waits several times for the thread
+/// that receives the next ones and takes 50 ms and more.
+pub const DECODE_FIFO: i32 = 3;
+
+/// The thread that receives and decrypts the pictures: one below the
+/// decoder, which must not wait for it, and above the rest of the program.
+const SCREEN_FIFO: i32 = DECODE_FIFO - 1;
+
 /// SCHED_FIFO for the audio threads, above the decoder: left at normal
 /// priority the decoder starved them in bursts and the audio chopped.
 /// Below the USB transport. Refused without the rtprio limit; then the
 /// thread just runs normally.
 fn realtime(shared: &Shared) {
+    fifo(shared, 10);
+}
+
+/// `SCHED_FIFO` at `priority` for the calling thread, when the settings
+/// ask for real-time priorities.
+fn fifo(shared: &Shared, priority: i32) {
     if !shared.config.realtime {
         return;
     }
-    let param = libc::sched_param { sched_priority: 10 };
+    let param = libc::sched_param {
+        sched_priority: priority,
+    };
     // SAFETY: the param struct is live for the call; a failure is ignored.
     unsafe {
         libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
@@ -839,6 +856,7 @@ impl AvSession {
             }
             info::STREAM_MAIN_SCREEN | info::STREAM_ALT_SCREEN => {
                 let port = self.listen("cp-screen", move |av, stream, stop| {
+                    fifo(&av.s, SCREEN_FIFO);
                     screen_loop(av, stream, id, stop)
                 });
                 if port == 0 {

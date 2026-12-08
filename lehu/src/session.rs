@@ -115,6 +115,8 @@ pub struct Driver {
     waiters: Vec<Waiter>,
     display: Option<Arc<Display>>,
     low_delay: bool,
+    /// `system.realtime-priority`.
+    realtime: bool,
     fast: bool,
     held: usize,
     active: Option<Box<dyn Session>>,
@@ -392,6 +394,7 @@ impl Driver {
             waiters: Vec::new(),
             display,
             low_delay: settings.decode.low_delay,
+            realtime: settings.system.realtime_priority,
             fast: settings.decode.fast,
             held: settings.decode.held_pictures as usize,
             active: None,
@@ -1855,10 +1858,12 @@ impl Driver {
             recycle: Some(Arc::clone(&self.ports.recycle)),
             held: self.held,
             content: self.android_content(),
-            // Android Auto's own thread has a priority to match; CarPlay's
-            // threads have none, so its decoder stays as it was.
-            priority: (self.kind() == Some(Kind::AndroidAuto))
-                .then_some(lehu_aa::session::DECODE_FIFO),
+            // Each protocol's receiving thread has a priority to match.
+            priority: match self.kind() {
+                Some(Kind::AndroidAuto) => Some(lehu_aa::session::DECODE_FIFO),
+                Some(Kind::CarPlay) if self.realtime => Some(lehu_cp::av::DECODE_FIFO),
+                _ => None,
+            },
         };
         match Decoder::start(codec, display, Arc::clone(&self.ports.video), options) {
             Ok(d) => {
