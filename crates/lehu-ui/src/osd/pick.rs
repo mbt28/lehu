@@ -12,7 +12,7 @@
 //! `FAST_PERCENT` a detent -- a list stepped through (Output, Channel,
 //! Country) only when Enter takes it.
 
-use lehu_core::settings::{BUFFER_MAX_MS, CursorSize, NightMode, Turning};
+use lehu_core::settings::{BUFFER_MAX_MS, CursorSize, NightMode, Turning, UiSize};
 use slint::SharedString;
 use toml::Value;
 
@@ -54,6 +54,8 @@ pub(super) enum Pick {
     CursorSize,
     /// How the map is made while it turns (Settings > Map).
     Turning,
+    /// How large the screens are drawn (Video).
+    UiSize,
 }
 
 impl Pick {
@@ -76,6 +78,7 @@ impl Pick {
             20 => Pick::Turning,
             21 => Pick::Resolution,
             22 => Pick::Dpi,
+            23 => Pick::UiSize,
             _ => Pick::None,
         }
     }
@@ -101,6 +104,7 @@ impl Pick {
             Pick::Turning => 20,
             Pick::Resolution => 21,
             Pick::Dpi => 22,
+            Pick::UiSize => 23,
         }
     }
 
@@ -175,6 +179,25 @@ pub(super) fn cursor_size_index(size: CursorSize) -> i32 {
     }
 }
 
+/// The Screen size row's options, in order.
+pub(super) fn ui_size_index(size: UiSize) -> i32 {
+    match size {
+        UiSize::Auto => 0,
+        UiSize::Normal => 1,
+        UiSize::Large => 2,
+        UiSize::Larger => 3,
+    }
+}
+
+fn ui_size_of(index: i32) -> UiSize {
+    match index {
+        1 => UiSize::Normal,
+        2 => UiSize::Large,
+        3 => UiSize::Larger,
+        _ => UiSize::Auto,
+    }
+}
+
 /// The While turning row's options, in order.
 pub(super) fn turning_index(turning: Turning) -> i32 {
     match turning {
@@ -241,7 +264,7 @@ impl<H: Host> State<H> {
             Pick::Device => DEVICES,
             Pick::Volume | Pick::Buffer | Pick::Level(_) | Pick::Output => AUDIO,
             Pick::Band | Pick::Width | Pick::Channel | Pick::Country => ACCESS_POINT,
-            Pick::Night | Pick::Fps | Pick::Resolution | Pick::Dpi => VIDEO,
+            Pick::Night | Pick::Fps | Pick::Resolution | Pick::Dpi | Pick::UiSize => VIDEO,
             Pick::Power => SYSTEM,
             Pick::Region | Pick::Voice | Pick::CursorSize | Pick::Turning => MAP_SETTINGS,
             _ => SETTINGS,
@@ -262,6 +285,7 @@ impl<H: Host> State<H> {
             Pick::Band | Pick::Fps => 2,
             Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32 + 1,
             Pick::Dpi => DPIS.len() as i32 + 1,
+            Pick::UiSize => 4,
             Pick::Width => self.ap_widths().len() as i32,
             _ if self.pick.listed() => self.pick_list.len() as i32,
             _ => 3,
@@ -302,6 +326,7 @@ impl<H: Host> State<H> {
                 Pick::Dpi => Some(dpi_index(self.host.settings().android_auto.dpi)),
                 Pick::CursorSize => Some(cursor_size_index(self.host.settings().map.cursor_size)),
                 Pick::Turning => Some(turning_index(self.host.settings().map.turning)),
+                Pick::UiSize => Some(ui_size_index(self.host.settings().display.ui_size)),
                 Pick::Power => Some(2), // Cancel: nothing goes down by accident
                 _ => Some(0),
             };
@@ -370,6 +395,16 @@ impl<H: Host> State<H> {
                             // The map takes it at its next tick.
                             Ok(value) => self.persist("map.cursor-size", value),
                             Err(e) => log::error!("cursor size: {e}"),
+                        }
+                    }
+                }
+                Pick::UiSize => {
+                    let size = ui_size_of(taken);
+                    if size != self.host.settings().display.ui_size {
+                        match Value::try_from(size) {
+                            // Taken when LEHU starts again.
+                            Ok(value) => self.persist("display.ui-size", value),
+                            Err(e) => log::error!("screen size: {e}"),
                         }
                     }
                 }

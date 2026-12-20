@@ -21,7 +21,13 @@ Five tiles:
 - **Linked Phones**: the phones LEHU knows.
 - **Map**: the offline map from the SD card ([map.md](map.md)). The knob
   zooms and its click opens the map's menu (so does the bar's menu key):
-  Go to, Home, Work, Route, Voice, and Stop route while a route is driven.
+  Go to, Home, Work, Route, Voice, and last Stop route while a route is
+  driven. While it guides, the map's bar has the next turn across its
+  whole width, and under it the arrival (or a speed camera ahead) beside
+  the keys; over the speed limit the speed shows in a red box. The volume
+  bar shows beside the keys, never over the turn. While Go to's keyboard
+  is up, the band with the next turn steps aside for it on panels that
+  are not wide; the voice still guides.
   Go to offers the recent destinations, one tap each, the nearest fuel,
   parking or charging, or a keyboard to type a street or a place, with the
   two best matches over it (List shows them all). Only the letters that
@@ -45,17 +51,19 @@ not, the card shows the map's next turn instead, also with the map closed.
 |---|---|
 | Connection | **Linked Phones**: known phones, to connect, stop or forget. **Wireless**: the access point (name, password, band, width, channel, country), the link speed, the Bluetooth name and Bluetooth devices |
 | Audio | the volume; levels for music, navigation, alerts and calls; the music buffer; the output device |
-| Video | Night (Day, Night or Auto, for the phone's projection; Night, and Auto once the sun is down, also dim LEHU's own screens); Android Auto's frame rate and resolution (Auto, the smallest that covers the panel, or 480p, 720p or 1080p, up to what the decoder takes and the board allows; a running session starts again on the new one); the reversing camera, its key and fast switch |
+| Video | Night (Day, Night or Auto, for the phone's projection; Night, and Auto once the sun is down, also dim LEHU's own screens); **Screen size** (Auto, 100 %, 125 % or 150 %: how large LEHU draws its screens, text and keys alike. Auto takes the largest the panel fits, 125 % on 1024 x 600, 1024 x 768 and 1920 x 720, 150 % on 1280 x 720; a size the panel can't fit is taken down to one it can. It applies when LEHU starts again); Android Auto's frame rate and resolution (Auto, the smallest that covers the panel, or 480p, 720p or 1080p, up to what the decoder takes and the board allows; a running session starts again on the new one); the reversing camera, its key and fast switch |
 | Map | **Region**: the map shown, from those on the card. **Voice**: the spoken prompts' voice. **Hardware cursor**: the position arrow on the display's hardware cursor, where it has one, and its **Cursor size** (Small, Medium or Large). **While turning**: how the map is made in a bend, Sharp, Soft colour (a little faster) or Half (much faster, pixelated) |
 | System | **Update**: the version running, and a new version of the system brought by the phone. **Info**: the kernel, LEHU OS and LEHU versions, live memory and CPU use, the connection and its bitrate. **Mouse** and **Hide pointer**: a mouse as a pointer, and the pointer going when still. **Power**: reboot or power off |
 
-Every change applies at once. Destructive actions (forget a phone, reboot,
-power off) ask first and open on Cancel.
+Every change applies at once, but Screen size, which applies when LEHU
+starts again. Destructive actions (forget a phone or a Bluetooth device,
+reboot, power off) ask first and open on Cancel.
 
 ## Wide panels
 
 On a panel at least 2.4 times as wide as it is tall (and 600 pixels tall
-or more, such as 1600 x 600) the same screens use the width:
+or more at 100 %, such as 1600 x 600, or 1920 x 720 at 125 %) the same
+screens use the width:
 
 - **Home**: the phone's tile at the left, full height. While something
   plays, Now playing lies across the top with its album art, and Map,

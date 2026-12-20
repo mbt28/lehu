@@ -22,6 +22,11 @@ fn size() -> (u32, u32) {
         .unwrap_or((800, 480))
 }
 
+/// The factor the screens are drawn at on that panel, as Auto picks.
+fn scale() -> f32 {
+    crate::scale(size().0, size().1, lehu_core::settings::UiSize::Auto)
+}
+
 struct Frame {
     pixels: Vec<u16>,
     width: u32,
@@ -134,7 +139,7 @@ fn phone_host() -> TestHost {
     };
     h.media_gen += 1;
     // The art at the size the program decodes it to for this panel.
-    let side = crate::art_size(size().0, size().1);
+    let side = crate::art_size(size().0, size().1, scale());
     let mut rgb = Vec::new();
     for y in 0..side {
         for x in 0..side {

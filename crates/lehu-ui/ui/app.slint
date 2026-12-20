@@ -9,8 +9,15 @@
 // Layout: a 56 px bar on every page (back, title, the links,
 // the clock), then fixed-height touch rows (72 px, 8 px apart, never a
 // fraction of the screen) or, at home, four tiles. Text is 16 / 20 / 28 /
-// 40 px; every other size would embed another set of glyphs. The colours
-// come from Theme, a day and a night palette with one meaning each.
+// 40 px (56 for the side panel's distance); every other size would embed
+// another set of glyphs, at each of the screen sizes below (build.rs). The
+// colours come from Theme, a day and a night palette with one meaning each.
+//
+// Sizes are the screens' own pixels: the program draws them 1, 1.25 or 1.5
+// times as large (Settings > Video > Screen size, lehu_ui::scale), so a
+// denser panel gets larger screens laid out for what that leaves them,
+// such as 853 x 480 on 1280 x 720. Screen.width and Screen.height are that
+// size; the mouse pointer alone is in the panel's pixels (phx).
 //
 // A wide panel (Screen.wide: 2.4 times as wide as tall or more, such as
 // 1600 x 600) has the same screens laid out for its width: Home's tiles in
@@ -128,6 +135,10 @@ export global Bridge {
     // How the map is made while it turns (map.turning): 0 sharp, 1 soft
     // colour, 2 half.
     in property <int> turning-choice;
+    // Video > Screen size (display.ui-size): 0 Auto, 1 100%, 2 125%,
+    // 3 150%; what it comes to on this panel, and when.
+    in property <int> ui-size-choice;
+    in property <string> ui-size-detail;
     // Settings > System: a mouse as a pointer (mouse.enabled), where the
     // display has a cursor plane to show it on, and its auto-hide.
     in property <bool> mouse-available;
@@ -565,6 +576,10 @@ global Theme {
     out property <color> focus: root.night ? #B07C00 : #FFB300;
     out property <color> danger: root.night ? #8E3034 : #E5484D;
     out property <color> danger-text: root.night ? #D9B8B9 : #FFFFFF;
+    // A warning as text on the bars and rows (a speed camera ahead, an
+    // error): danger lightened to read at a glance, at night too, where
+    // danger itself is too dark for text (2.3:1).
+    out property <color> warn: root.night ? #E0605F : #FF6B70;
     out property <length> gap: 8px;
     out property <length> row-h: 72px;
 }
@@ -780,7 +795,7 @@ component TopBar inherits Rectangle {
             spacing: 16px;
             Text {
                 text: root.note;
-                color: root.note-error ? Theme.danger : Theme.dim;
+                color: root.note-error ? Theme.warn : Theme.dim;
                 font-size: 20px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1090,7 +1105,7 @@ component OptionKey inherits Rectangle {
     Text {
         text: root.label;
         color: root.taken ? (root.danger ? Theme.danger-text : Theme.accent-text)
-             : root.danger ? Theme.danger : Theme.dim;
+             : root.danger ? Theme.warn : Theme.dim;
         font-size: 20px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -1487,9 +1502,11 @@ export global CameraPanel {
 // there: `lehu_ui::map_area`, which a test keeps in step with this).
 export global MapBar {
     out property <bool> side: Screen.wide;
-    // Taller while it guides: the next turn and the keys side by side.
+    // Guiding, the next turn has a row of its own over the keys; a route
+    // shown whole, a taller row beside them.
+    out property <length> turn-h: !root.side && Bridge.map-guiding && !Bridge.map-preview ? 76px : 0px;
     out property <length> height: root.side ? Screen.height
-        : Bridge.map-guiding || Bridge.map-preview ? 84px : 64px;
+        : Bridge.map-preview ? 84px : root.turn-h + 64px;
     out property <length> x: root.side ? Screen.width - Screen.side : 0px;
     out property <length> y: Screen.height - root.height;
     out property <length> width: root.side ? Screen.side : Screen.width;
@@ -1515,9 +1532,10 @@ export global MapMenu {
     out property <length> y: 0px;
     out property <length> height: Screen.height;
     out property <length> spacing: 4px;
-    // What its rows have: down to the bar, or in the side panel to the
-    // bar's keys.
-    out property <length> room: (MapBar.side ? MapBar.keys-y : MapBar.y) - root.y;
+    // What its rows have: down to the bar's keys (over the map only the
+    // menu's column shows while it is open, the keys at its foot; the
+    // turn's row of a guiding bar is under it).
+    out property <length> room: MapBar.keys-y - root.y;
     // The rows shown: the menu's own (those that apply), or the route's.
     out property <int> rows: Bridge.map-menu-page == 1 ? 4
         : (Bridge.map-away ? 1 : 0) + (Bridge.map-on-route ? 1 : 0)
@@ -1535,6 +1553,10 @@ export global MapMenu {
 // give it their right; over the camera it stays the band, which covers
 // less of the picture.
 export global NavCardBox {
+    // Up: the card, except as a band over Go to's keyboard, which needs the
+    // height (the voice still guides).
+    out property <bool> shown: Bridge.nav-card
+        && !(Bridge.screen == 20 && Bridge.dest-typing && !root.side);
     out property <bool> side: Screen.wide && Bridge.screen != 9;
     out property <length> x: root.side ? Screen.width - Screen.side : 0px;
     out property <length> y: 0px;
@@ -1553,23 +1575,85 @@ export global VolumeBar {
     // On a wide panel's map: in its side panel, which is the window shown
     // there, over the zoom keys.
     out property <bool> side: MapBar.side && Bridge.screen == 19;
+    // On a narrower panel's map: in its bar, the window shown there, left
+    // of the keys (and of Me and the muted key), never over the turn.
+    out property <bool> in-bar: !MapBar.side && Bridge.screen == 19;
     // Close set, without the speaker: in the column, and over those keys.
-    out property <bool> compact: root.narrow || root.side;
+    out property <bool> compact: root.narrow || root.side || root.in-bar;
     // Elsewhere on a wide panel it lies over the middle of the pages' bar,
     // left of the navigation card when that has the side: there are only
     // words under it there. An icon under it would be drawn over it -- the
     // renderer does not keep a path to the part of the screen that changed
     // -- and a wide panel's pages have icons where the bar otherwise is.
-    out property <length> room: Bridge.nav-card && NavCardBox.side ? NavCardBox.x : Screen.width;
-    out property <length> height: root.narrow ? 48px : 64px;
+    out property <length> room: NavCardBox.shown && NavCardBox.side ? NavCardBox.x : Screen.width;
+    // Elsewhere on a narrower panel: over the middle of the pages' bar too,
+    // clear of Back at its left and the link icons and clock at its right
+    // (under the navigation band when that is up), not over the rows.
+    out property <length> height: root.narrow ? 48px : root.in-bar ? MapBar.key-h
+        : Screen.wide ? 64px : Screen.bar-h;
     out property <length> x: root.narrow ? CameraPanel.x
         : root.side ? MapBar.x + MapBar.pad
-        : Screen.wide ? (root.room - root.width) / 2 : (Screen.width - root.width) / 2;
+        : root.in-bar ? MapBar.x + MapBar.pad
+        : Screen.wide ? (root.room - root.width) / 2 : (Screen.width - root.width) / 2 - 40px;
     out property <length> y: root.narrow ? CameraPanel.y + CameraPanel.height - root.height
         : root.side ? MapBar.keys-y
-        : Screen.wide ? 0px : Screen.height - 88px;
+        : root.in-bar ? MapBar.keys-y
+        : Screen.wide ? 0px : NavCardBox.shown && !NavCardBox.side ? NavCardBox.height : 0px;
     out property <length> width: root.narrow ? CameraPanel.width
-        : root.side ? 2 * MapBar.key-w + MapBar.spacing : 480px;
+        : root.side ? 2 * MapBar.key-w + MapBar.spacing
+        : root.in-bar ? MapBar.width - MapBar.keys-w - MapBar.key-w - MapBar.mute-w - 2 * MapBar.spacing
+        : Screen.wide ? 480px : 360px;
+}
+
+// How fast we go, by the road's limit sign when it has one; over the limit
+// the speed in a filled warning box, not just a colour (at night a red
+// numeral alone all but vanishes). `big`: a wide panel's side panel.
+component SpeedView inherits HorizontalLayout {
+    in property <bool> big;
+    spacing: root.big ? 12px : 6px;
+    alignment: start;
+    if Bridge.map-limit != "": VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 48px;
+            height: 48px;
+            border-radius: 24px;
+            background: Theme.night ? #B8BEC4 : #FFFFFF;
+            border-width: 5px;
+            border-color: Theme.danger;
+            Text {
+                text: Bridge.map-limit;
+                color: #000000;
+                font-size: 20px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            border-radius: 8px;
+            background: Bridge.map-over ? Theme.danger : transparent;
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                min-width: 48px;
+                Text {
+                    text: Bridge.map-speed;
+                    color: Bridge.map-over ? Theme.danger-text : Theme.text;
+                    font-size: root.big ? 40px : 28px;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "km/h";
+                    color: Bridge.map-over ? Theme.danger-text : Theme.dim;
+                    font-size: 16px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
 }
 
 // The small arrow of the turn close behind the next one, under "then".
@@ -1580,7 +1664,7 @@ component ThenHint inherits VerticalLayout {
     Text {
         text: "then";
         color: Theme.dim;
-        font-size: 12px;
+        font-size: 16px;
         horizontal-alignment: center;
     }
     HorizontalLayout {
@@ -1653,31 +1737,33 @@ component NavCardView inherits Rectangle {
             Text {
                 text: Bridge.nav-maneuver;
                 color: Theme.text;
-                font-size: 20px;
+                font-size: 28px;
                 overflow: elide;
             }
             Text {
                 text: Bridge.nav-road;
-                color: Theme.dim;
+                color: Theme.text;
                 font-size: 20px;
                 overflow: elide;
             }
         }
         if Bridge.nav-then > 0: ThenHint { arrow: Bridge.nav-then; }
         Rectangle { horizontal-stretch: 1; }
-        VerticalLayout {
-            alignment: center;
+        // The arrival on one line, labelled and smaller than the clock in
+        // the bar under the band, so the two never read as two clocks.
+        HorizontalLayout {
+            spacing: 8px;
             Text {
                 text: Bridge.nav-eta;
                 color: Theme.text;
-                font-size: 28px;
-                horizontal-alignment: right;
+                font-size: 20px;
+                vertical-alignment: center;
             }
             if Bridge.nav-eta-note != "": Text {
                 text: Bridge.nav-eta-note;
                 color: Theme.dim;
-                font-size: 16px;
-                horizontal-alignment: right;
+                font-size: 20px;
+                vertical-alignment: center;
             }
         }
     }
@@ -1796,7 +1882,7 @@ component NavSideView inherits Rectangle {
             Text {
                 text: Bridge.nav-eta;
                 color: Theme.text;
-                font-size: 36px;
+                font-size: 40px;
             }
             if Bridge.nav-eta-note != "": Text {
                 text: Bridge.nav-eta-note;
@@ -1985,13 +2071,13 @@ component MediaTile inherits Rectangle {
                     Text {
                         text: Bridge.media-elapsed;
                         color: Theme.dim;
-                        font-size: 14px;
+                        font-size: 16px;
                         horizontal-stretch: 1;
                     }
                     Text {
                         text: Bridge.media-total;
                         color: Theme.dim;
-                        font-size: 14px;
+                        font-size: 16px;
                     }
                 }
             }
@@ -2095,7 +2181,7 @@ component HomeWide inherits Rectangle {
 component ScreenHome inherits Rectangle {
     background: Theme.bg;
     if !Screen.wide: VerticalLayout {
-        if !Bridge.nav-card: TopBar { title: "LEHU"; back: false; }
+        TopBar { title: "LEHU"; back: false; }
         VerticalLayout {
             vertical-stretch: 1;
             padding: Theme.gap;
@@ -2685,6 +2771,25 @@ component ScreenVideo inherits ListPage {
             Bridge.pick-option(i);
         }
     }
+    // How large the screens are drawn: Auto as large as the panel fits.
+    SegmentRow {
+        ring-key: "ui-size";
+        icon: "settings";
+        label: "Screen size";
+        detail: Bridge.ui-size-detail;
+        options: ["Auto", "100%", "125%", "150%"];
+        seg-w: 84px;
+        current: Bridge.ui-size-choice;
+        choosing: Bridge.pick == 23;
+        choice: Bridge.pick-choice;
+        clicked => { Bridge.pick-press(23); }
+        picked(i) => {
+            if (Bridge.pick != 23) {
+                Bridge.pick-press(23);
+            }
+            Bridge.pick-option(i);
+        }
+    }
     SegmentRow {
         ring-key: "fps";
         icon: "video";
@@ -2940,11 +3045,13 @@ component ScreenBtDevice inherits ListPage {
         more: false;
         clicked => { Bridge.bt-connect(Bridge.bt-current.id, !Bridge.bt-current.connected); }
     }
+    // Apart from Connect: a slip of the finger never lands on it.
+    Rectangle { height: 24px; }
     NavRow {
         ring-key: "forget";
         icon: "trash";
         label: "Forget";
-        label-color: Theme.danger;
+        label-color: Theme.warn;
         more: false;
         clicked => { Bridge.bt-forget(Bridge.bt-current.id); }
     }
@@ -3032,7 +3139,7 @@ component ScreenUpdate inherits ListPage {
     if Bridge.update-stage == 2: ProgressLine { text: "Checking the update..."; }
     if Bridge.update-stage == 4: ProgressLine {
         text: Bridge.update-message;
-        text-color: Theme.danger;
+        text-color: Theme.warn;
     }
     if Bridge.update-stage == 3: InfoLine {
         icon: "update";
@@ -3142,7 +3249,7 @@ component ScreenUpdatePhone inherits Rectangle {
             alignment: center;
             if Bridge.update-serve-error != "": ProgressLine {
                 text: Bridge.update-serve-error;
-                text-color: Theme.danger;
+                text-color: Theme.warn;
             }
             if Bridge.update-serve-error == "" && Bridge.update-stage == 0: ProgressLine {
                 text: Bridge.update-transfer != "" ? "Paused at " + Bridge.update-transfer : "Waiting for the phone";
@@ -3157,7 +3264,7 @@ component ScreenUpdatePhone inherits Rectangle {
             }
             if Bridge.update-serve-error == "" && Bridge.update-stage == 4: ProgressLine {
                 text: Bridge.update-message;
-                text-color: Theme.danger;
+                text-color: Theme.warn;
             }
             }
             if Bridge.update-can-cancel: NavRow {
@@ -3326,9 +3433,8 @@ component ScreenMap inherits Rectangle {
     property <bool> me: Bridge.map-away && !Bridge.map-preview
         && !(MapBar.side && Bridge.map-menu-open);
     property <length> me-x: root.keys-x - (root.me ? MapBar.key-w + MapBar.spacing : 0px);
-    // Guiding, the muted key is over the keys, beside the attribution: the
-    // turn keeps the room. A route shown whole has no muted key.
-    property <bool> mute-up: Bridge.map-guiding || Bridge.map-preview;
+    // A route shown whole: the attribution over the keys, and no muted key.
+    property <bool> mute-up: Bridge.map-preview;
     property <length> mute-x: root.me-x
         - (Bridge.map-voice || root.mute-up ? 0px : MapBar.mute-w + MapBar.spacing);
     // The side panel: Me and the muted key over the keys' row, where the
@@ -3429,132 +3535,13 @@ component ScreenMap inherits Rectangle {
                     overflow: elide;
                 }
             }
-            if !Bridge.map-preview && Bridge.map-flash == "" && Bridge.map-guiding: HorizontalLayout {
-                padding: 6px;
-                padding-left: 10px;
-                spacing: 8px;
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 64px;
-                        height: 64px;
-                        border-radius: 12px;
-                        background: Theme.ok;
-                        Icon {
-                            x: 8px;
-                            y: 8px;
-                            kind: "nav" + Bridge.map-arrow;
-                            view: 48;
-                            size: 48px;
-                            weight: 6px;
-                            ink: Theme.bg;
-                        }
-                    }
-                }
-                Text {
-                    text: Bridge.map-distance;
-                    color: Theme.text;
-                    font-size: 36px;
-                    vertical-alignment: center;
-                }
-                // The manoeuvre, the road, and under them the arrival; the
-                // turn after it close by.
-                VerticalLayout {
-                    horizontal-stretch: 0;
-                    alignment: center;
-                    Text {
-                        text: Bridge.map-maneuver;
-                        color: Theme.text;
-                        font-size: 20px;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: Bridge.map-road;
-                        color: Theme.dim;
-                        font-size: 16px;
-                        overflow: elide;
-                    }
-                    // A speed camera ahead takes the arrival's line: the
-                    // sign and how far, in the warning colour.
-                    if Bridge.map-camera != "": HorizontalLayout {
-                        spacing: 4px;
-                        Icon {
-                            kind: "camera";
-                            ink: Theme.danger;
-                            size: 18px;
-                        }
-                        Text {
-                            text: Bridge.map-camera;
-                            color: Theme.danger;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                        }
-                    }
-                    if Bridge.map-camera == "" && Bridge.map-eta != "": HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: Bridge.map-eta;
-                            color: Theme.text;
-                            font-size: 14px;
-                        }
-                        Text {
-                            text: Bridge.map-eta-note;
-                            color: Theme.dim;
-                            font-size: 14px;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                    }
-                }
-                if Bridge.map-then > 0: ThenHint { arrow: Bridge.map-then; }
-                Rectangle { horizontal-stretch: 1; }
-                // How fast we go, by the road's limit sign when it has one;
-                // in the warning colour over the limit.
-                if Bridge.map-speed != "": HorizontalLayout {
-                    spacing: 6px;
-                    if Bridge.map-limit != "": VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 48px;
-                            height: 48px;
-                            border-radius: 24px;
-                            background: Theme.night ? #B8BEC4 : #FFFFFF;
-                            border-width: 5px;
-                            border-color: Theme.danger;
-                            Text {
-                                text: Bridge.map-limit;
-                                color: #000000;
-                                font-size: 20px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        min-width: 40px;
-                        Text {
-                            text: Bridge.map-speed;
-                            color: Bridge.map-over ? Theme.danger : Theme.text;
-                            font-size: 28px;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: "km/h";
-                            color: Theme.dim;
-                            font-size: 12px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-            }
             if !Bridge.map-preview && Bridge.map-flash == "" && !Bridge.map-guiding: VerticalLayout {
                 padding-left: 24px;
                 alignment: center;
                 if Bridge.map-camera == "": Text {
                     text: Bridge.map-label;
                     color: Theme.text;
-                    font-size: 16px;
+                    font-size: 20px;
                     overflow: elide;
                 }
                 // Without a route, a speed camera on the road ahead takes
@@ -3563,22 +3550,127 @@ component ScreenMap inherits Rectangle {
                     spacing: 6px;
                     Icon {
                         kind: "camera";
-                        ink: Theme.danger;
-                        size: 22px;
+                        ink: Theme.warn;
                     }
                     Text {
                         text: Bridge.map-camera;
-                        color: Theme.danger;
-                        font-size: 18px;
+                        color: Theme.warn;
+                        font-size: 20px;
                         vertical-alignment: center;
                     }
                 }
                 Text {
                     text: "© OpenStreetMap contributors";
                     color: Theme.dim;
-                    font-size: 12px;
+                    font-size: 16px;
                     overflow: elide;
                 }
+            }
+        }
+        // Guiding: the next turn across the whole bar, the keys under it
+        // with the arrival and the attribution beside them. Nothing of the
+        // turn ever gives way to the keys.
+        if !MapBar.side && !Bridge.map-preview && Bridge.map-flash == "" && Bridge.map-guiding: HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: MapBar.turn-h;
+            padding: 6px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 64px;
+                    height: 64px;
+                    border-radius: 12px;
+                    background: Theme.ok;
+                    Icon {
+                        x: 8px;
+                        y: 8px;
+                        kind: "nav" + Bridge.map-arrow;
+                        view: 48;
+                        size: 48px;
+                        weight: 6px;
+                        ink: Theme.bg;
+                    }
+                }
+            }
+            Text {
+                text: Bridge.map-distance;
+                color: Theme.text;
+                font-size: 40px;
+                vertical-alignment: center;
+            }
+            // The manoeuvre and the road: the room left is theirs.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text {
+                    text: Bridge.map-maneuver;
+                    color: Theme.text;
+                    font-size: 28px;
+                    overflow: elide;
+                }
+                Text {
+                    text: Bridge.map-road;
+                    color: Theme.text;
+                    font-size: 20px;
+                    overflow: elide;
+                }
+            }
+            if Bridge.map-then > 0: ThenHint { arrow: Bridge.map-then; }
+            if Bridge.map-speed != "": SpeedView { }
+        }
+        if !MapBar.side && !Bridge.map-preview && Bridge.map-flash == "" && Bridge.map-guiding: VerticalLayout {
+            x: 0px;
+            y: MapBar.turn-h;
+            width: root.mute-x - MapBar.spacing;
+            height: parent.height - MapBar.turn-h;
+            padding-left: 10px;
+            padding-bottom: 4px;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 12px;
+                // A speed camera ahead: the sign and how far, before the
+                // arrival.
+                if Bridge.map-camera != "": HorizontalLayout {
+                    spacing: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            kind: "camera";
+                            ink: Theme.warn;
+                        }
+                    }
+                    Text {
+                        text: Bridge.map-camera;
+                        color: Theme.warn;
+                        font-size: 20px;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: Bridge.map-eta;
+                    color: Theme.text;
+                    font-size: 20px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: Bridge.map-eta-note;
+                    color: Theme.dim;
+                    font-size: 20px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+            Text {
+                text: "© OpenStreetMap contributors";
+                color: Theme.dim;
+                font-size: 16px;
+                overflow: elide;
             }
         }
         // The side panel's words, over its keys; the menu takes their place
@@ -3622,11 +3714,11 @@ component ScreenMap inherits Rectangle {
                     spacing: 8px;
                     Icon {
                         kind: "camera";
-                        ink: Theme.danger;
+                        ink: Theme.warn;
                     }
                     Text {
                         text: Bridge.map-camera;
-                        color: Theme.danger;
+                        color: Theme.warn;
                         font-size: 20px;
                         vertical-alignment: center;
                     }
@@ -3639,37 +3731,7 @@ component ScreenMap inherits Rectangle {
                 // one, in the warning colour over the limit; the arrival.
                 HorizontalLayout {
                     spacing: 12px;
-                    if Bridge.map-speed != "" && Bridge.map-limit != "": VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 48px;
-                            height: 48px;
-                            border-radius: 24px;
-                            background: Theme.night ? #B8BEC4 : #FFFFFF;
-                            border-width: 5px;
-                            border-color: Theme.danger;
-                            Text {
-                                text: Bridge.map-limit;
-                                color: #000000;
-                                font-size: 20px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    if Bridge.map-speed != "": VerticalLayout {
-                        alignment: center;
-                        Text {
-                            text: Bridge.map-speed;
-                            color: Bridge.map-over ? Theme.danger : Theme.text;
-                            font-size: 40px;
-                        }
-                        Text {
-                            text: "km/h";
-                            color: Theme.dim;
-                            font-size: 14px;
-                        }
-                    }
+                    if Bridge.map-speed != "": SpeedView { big: true; }
                     Rectangle { horizontal-stretch: 1; }
                     if Bridge.map-eta != "": VerticalLayout {
                         alignment: center;
@@ -3705,11 +3767,11 @@ component ScreenMap inherits Rectangle {
                     spacing: 8px;
                     Icon {
                         kind: "camera";
-                        ink: Theme.danger;
+                        ink: Theme.warn;
                     }
                     Text {
                         text: Bridge.map-camera;
-                        color: Theme.danger;
+                        color: Theme.warn;
                         font-size: 20px;
                         vertical-alignment: center;
                     }
@@ -3724,7 +3786,7 @@ component ScreenMap inherits Rectangle {
             height: MapBar.pad;
             text: "© OpenStreetMap contributors";
             color: Theme.dim;
-            font-size: 12px;
+            font-size: 16px;
             horizontal-alignment: right;
             vertical-alignment: center;
         }
@@ -3736,7 +3798,7 @@ component ScreenMap inherits Rectangle {
             height: root.key-y - 2px;
             text: "© OpenStreetMap contributors";
             color: Theme.dim;
-            font-size: 11px;
+            font-size: 16px;
             horizontal-alignment: right;
             vertical-alignment: center;
         }
@@ -3860,14 +3922,6 @@ component ScreenMap inherits Rectangle {
                 more: false;
                 clicked => { Bridge.map-menu-pick(0); }
             }
-            if Bridge.map-on-route: NavRow {
-                height: MapMenu.row-h;
-                ring-key: "menu-stop";
-                icon: "stop";
-                label: "Stop route";
-                more: false;
-                clicked => { Bridge.map-menu-pick(1); }
-            }
             if Bridge.map-can-search: NavRow {
                 height: MapMenu.row-h;
                 ring-key: "menu-goto";
@@ -3911,6 +3965,17 @@ component ScreenMap inherits Rectangle {
                 detail: Bridge.map-voice ? "On" : "Off";
                 more: false;
                 clicked => { Bridge.map-menu-pick(5); }
+            }
+            // Last, away from My position and the destinations: a slip
+            // never ends the route.
+            if Bridge.map-on-route: NavRow {
+                height: MapMenu.row-h;
+                ring-key: "menu-stop";
+                icon: "stop";
+                label: "Stop route";
+                label-color: Theme.warn;
+                more: false;
+                clicked => { Bridge.map-menu-pick(1); }
             }
         }
         // Route's choices: the fastest or the shortest (the green dot on
@@ -4121,7 +4186,7 @@ component Editor inherits Rectangle {
             padding-left: 16px;
             Text {
                 text: Bridge.editor-error == "" ? Bridge.editor-label : Bridge.editor-error;
-                color: Bridge.editor-error == "" ? Theme.text : Theme.danger;
+                color: Bridge.editor-error == "" ? Theme.text : Theme.warn;
                 font-size: 20px;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
@@ -4265,7 +4330,7 @@ component ScreenDest inherits Rectangle {
             padding-left: 16px;
             Text {
                 text: Bridge.dest-note;
-                color: Bridge.dest-error ? Theme.danger : Theme.text;
+                color: Bridge.dest-error ? Theme.warn : Theme.text;
                 font-size: 20px;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
@@ -4489,7 +4554,7 @@ export component AppWindow inherits Window {
     // is a window over the picture and the view stays where it is.
     // On a wide panel it is at their side instead: they keep their height
     // and are as wide as it leaves them.
-    property <bool> card: Bridge.nav-card && Bridge.screen != 9 && Bridge.screen != 19;
+    property <bool> card: NavCardBox.shown && Bridge.screen != 9 && Bridge.screen != 19;
     property <length> top: root.card && !NavCardBox.side ? NavCardBox.height : 0px;
     property <length> view-w: root.card && NavCardBox.side ? NavCardBox.x : root.width;
 
@@ -4513,19 +4578,21 @@ export component AppWindow inherits Window {
     if Bridge.screen == 19 && !root.modal: ScreenMap      { }
     if Bridge.screen == 20 && !root.modal: ScreenDest { x: 0px; y: root.top; width: root.view-w; height: root.height - root.top; }
     if Bridge.screen == 21 && !root.modal: ScreenMapSettings { x: 0px; y: root.top; width: root.view-w; height: root.height - root.top; }
-    if Bridge.nav-card && !NavCardBox.side: NavCardView {}
-    if Bridge.nav-card && NavCardBox.side: NavSideView {}
+    if NavCardBox.shown && !NavCardBox.side: NavCardView {}
+    if NavCardBox.shown && NavCardBox.side: NavSideView {}
     if Bridge.prompt-kind != 0: Prompt {}
     if Bridge.prompt-kind == 0 && Bridge.editing >= 0: Editor {}
     // Over everything, including dialogs; display only (no input).
     if Bridge.volume-bar: VolumeBarView {}
     // The mouse pointer, where the display leaves it to the screens: the
     // last thing drawn, and nothing a touch can land on.
+    // In the panel's own pixels: the program knows the pointer by them,
+    // and its picture is made for them, whatever the screens' size.
     if Bridge.pointer-on: Image {
-        x: Bridge.pointer-x * 1px;
-        y: Bridge.pointer-y * 1px;
-        width: self.source.width * 1px;
-        height: self.source.height * 1px;
+        x: Bridge.pointer-x * 1phx;
+        y: Bridge.pointer-y * 1phx;
+        width: self.source.width * 1phx;
+        height: self.source.height * 1phx;
         source: Bridge.pointer-image;
     }
 }

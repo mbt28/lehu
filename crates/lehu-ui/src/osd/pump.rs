@@ -129,6 +129,27 @@ impl<H: Host> State<H> {
             bridge.set_map_cursor(cursor.1);
             bridge.set_cursor_size_choice(cursor.2);
         }
+        // Screen size: the option chosen, and what it comes to on this
+        // panel -- in force now, or once LEHU starts again.
+        let size = self.host.settings().display.ui_size;
+        let sized = (
+            super::pick::ui_size_index(size),
+            crate::scale(self.panel.0, self.panel.1, size),
+        );
+        if Some(sized) != self.p_ui_size {
+            self.p_ui_size = Some(sized);
+            bridge.set_ui_size_choice(sized.0);
+            let percent = (sized.1 * 100.0).round();
+            let detail = if sized.1 == self.scale {
+                compose(&mut self.scratch, format_args!("{percent}%"))
+            } else {
+                compose(
+                    &mut self.scratch,
+                    format_args!("{percent}% when LEHU starts again"),
+                )
+            };
+            bridge.set_ui_size_detail(SharedString::from(detail));
+        }
         let turning = super::pick::turning_index(self.host.settings().map.turning);
         if Some(turning) != self.p_turning {
             self.p_turning = Some(turning);

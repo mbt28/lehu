@@ -242,6 +242,9 @@ pub struct AppHost {
     /// The map: the display it goes on, the viewer while its screen is up,
     /// the tile set and the view it shows.
     map_display: Option<Arc<Display>>,
+    /// The factor the screens are drawn at, as they started
+    /// (`lehu_ui::scale`).
+    ui_scale: f32,
     /// The mouse pointer shows on the cursor plane.
     pointer_shown: bool,
     map: Option<Viewer>,
@@ -348,11 +351,14 @@ impl AppHost {
         let camera_present = display.as_ref().is_some_and(|d| d.has_video())
             && lehu_camera::present(&settings.camera.device);
         let map_display = display.clone();
+        let ui_scale = display.as_ref().map_or(1.0, |d| {
+            lehu_ui::scale(d.width(), d.height(), settings.display.ui_size)
+        });
         // On a wide panel the map has what the screens' side panel leaves.
         if let Some(d) = &map_display
             && d.has_map()
         {
-            let (w, h) = lehu_ui::map_area(d.width(), d.height());
+            let (w, h) = lehu_ui::map_area(d.width(), d.height(), ui_scale);
             d.set_canvas_area(w, h);
         }
         let pointer_shown = false;
@@ -426,6 +432,7 @@ impl AppHost {
             update_install: false,
             video_bytes: 0,
             map_display,
+            ui_scale,
             pointer_shown,
             map: None,
             map_set: None,
@@ -1690,11 +1697,12 @@ impl AppHost {
             (Some(set), Some(display)) => View::fitting(
                 &line,
                 display.canvas_area(),
-                if lehu_ui::wide(display.width(), display.height()) {
+                if lehu_ui::wide(display.width(), display.height(), self.ui_scale) {
                     MAP_PREVIEW_INSET_WIDE
                 } else {
                     MAP_PREVIEW_INSET
-                },
+                }
+                .map(|px| lehu_ui::scaled(px, self.ui_scale)),
                 set.min_zoom,
                 set.top_zoom(),
             )

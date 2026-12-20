@@ -347,6 +347,10 @@ struct State<H> {
     p_mouse: Option<(bool, bool, bool)>,
     /// The While turning row's option, as shown.
     p_turning: Option<i32>,
+    /// The Screen size row as shown: its option and its line.
+    p_ui_size: Option<(i32, f32)>,
+    /// The panel's size, in its own pixels.
+    panel: (u32, u32),
     p_ssid: Last,
     p_pass: Last,
     p_bt_name: Last,
@@ -371,6 +375,8 @@ struct State<H> {
     /// The panel is a wide one (`crate::wide`): the screens are laid out
     /// for it.
     wide: bool,
+    /// The factor the screens are drawn at (`crate::scale`).
+    scale: f32,
     /// The held Backspace was pressed in the editor.
     erase_edits: bool,
     /// The row with the ring went away while its screen stayed: next tick,
@@ -471,6 +477,8 @@ struct State<H> {
     device_id: String,
     /// The Forget question's title ("Forget <name>?").
     device_ask: String,
+    /// The Bluetooth device Forget asks about.
+    bt_forget_id: String,
 
     // ── now playing and the navigation card ─────────────────────────────
     media_seen: bool,
@@ -642,6 +650,8 @@ impl<H: Host> State<H> {
             p_cursor: None,
             p_mouse: None,
             p_turning: None,
+            p_ui_size: None,
+            panel: (800, 480),
             p_ssid: Last::default(),
             p_pass: Last::default(),
             p_bt_name: Last::default(),
@@ -656,6 +666,7 @@ impl<H: Host> State<H> {
             key_used: false,
             focus_seed: false,
             wide: false,
+            scale: 1.0,
             p_screen: -1,
             p_modal: false,
             erase_edits: false,
@@ -717,6 +728,7 @@ impl<H: Host> State<H> {
             p_active_phone: Last::default(),
             device_id: String::new(),
             device_ask: String::new(),
+            bt_forget_id: String::new(),
             media_seen: false,
             p_media_gen: 0,
             p_media_available: false,
@@ -1024,7 +1036,20 @@ impl<H: Host> State<H> {
                 self.bt_seen = false; // re-pump bt-current now
             }
             Action::BtConnect(id, on) => self.host.bt_connect(id.as_str(), on),
-            Action::BtForget(id) => self.host.bt_forget(id.as_str()),
+            // Asked first: a remote forgotten may be the only way in.
+            Action::BtForget(id) => {
+                let name = self
+                    .host
+                    .bt_paired()
+                    .iter()
+                    .find(|d| d.id == id.as_str())
+                    .map_or("the device", |d| d.name.as_str());
+                self.device_ask = format!("Forget {name}?");
+                self.bt_forget_id.clear();
+                self.bt_forget_id.push_str(id.as_str());
+                self.system_ask = Ask::ForgetBt;
+                self.dialog_dirty = true;
+            }
             Action::DevicePress(id) => self.device_press(&bridge, id.as_str()),
             Action::MediaKey(key) => self.media_key(key),
             // Asked first: the head unit restarts.
@@ -1204,17 +1229,22 @@ impl<H: Host> Osd<H> {
                 "the screens need a size".into(),
             ));
         }
-        let (ui, win) = platform::create(width, height)?;
+        // The screens' size, as chosen when they start (a change applies
+        // the next time).
+        let scale = crate::scale(width, height, host.settings().display.ui_size);
+        let (ui, win) = platform::create(width, height, scale)?;
         let actions: Actions = Rc::new(RefCell::new(VecDeque::with_capacity(ACTIONS)));
         let mut st = State::new(host);
-        st.wide = crate::wide(width, height);
+        st.wide = crate::wide(width, height, scale);
+        st.scale = scale;
+        st.panel = (width, height);
         wire(&ui, &actions);
         {
-            // The panel, before the first frame: the screens are drawn 1:1
-            // and lay themselves out for it.
+            // The panel, before the first frame: the screens are drawn at
+            // `scale` and lay themselves out for what that leaves them.
             let screen = ui.global::<Screen<'_>>();
-            screen.set_width(width as f32);
-            screen.set_height(height as f32);
+            screen.set_width(width as f32 / scale);
+            screen.set_height(height as f32 / scale);
             screen.set_wide(st.wide);
             let bridge = ui.global::<Bridge<'_>>();
             bridge.set_editing(-1);
@@ -1228,7 +1258,7 @@ impl<H: Host> Osd<H> {
         let pixels = width as usize * height as usize;
         let (stride, lines) = rotate.size(width, height);
         log::info!(
-            "screens: {width}x{height} RGB565, {} KB frame{}",
+            "screens: {width}x{height} RGB565 at {scale}x, {} KB frame{}",
             (pixels * 2) / 1024,
             match rotate {
                 Rotate::None => "",
@@ -1404,7 +1434,8 @@ impl<H: Host> Osd<H> {
     /// fit entirely between two ticks still delivers a press + release pair.
     fn pointer_events(&mut self) {
         let p = self.input.take_pointer();
-        let position = LogicalPosition::new(p.x as f32, p.y as f32);
+        // The touch is in the panel's pixels, the screens in their own.
+        let position = LogicalPosition::new(p.x as f32 / self.st.scale, p.y as f32 / self.st.scale);
         let window = self.ui.window();
         let st = &mut self.st;
         // The camera view with its column down: a touch only brings the
@@ -1587,6 +1618,7 @@ impl<H: Host> Osd<H> {
         if st.p_screen == CAMERA && st.panel_up {
             let panel = self.ui.global::<CameraPanel<'_>>();
             return Some(rect(
+                st.scale,
                 panel.get_x(),
                 panel.get_y(),
                 panel.get_width(),
@@ -1596,22 +1628,24 @@ impl<H: Host> Osd<H> {
         // A change the next tick has not pumped yet brings the bar up too.
         let pending = st.volume_seen && st.host.volume_generation() != st.p_volume_gen;
         let bar_up = pending || (st.volume_bar && st.now() < st.volume_bar_until);
-        // The map's menu, the bar's keys at its foot; else its bar, while
-        // the volume bar is not up. On a wide panel the bar is the side
-        // panel beside the map, never off: the volume bar shows in it.
+        // The map's menu, the bar's keys at its foot, while the volume bar
+        // is not up; else its bar, where the volume bar shows too (on a
+        // wide panel the bar is the side panel beside the map, never off).
         let bar_up_here = bar_up && !st.wide;
         if st.p_screen == MAP && st.map_menu && !bar_up_here {
             let menu = self.ui.global::<MapMenu<'_>>();
             return Some(rect(
+                st.scale,
                 menu.get_x(),
                 menu.get_y(),
                 menu.get_width(),
                 menu.get_height(),
             ));
         }
-        if st.p_screen == MAP && !bar_up_here {
+        if st.p_screen == MAP {
             let bar = self.ui.global::<MapBar<'_>>();
             return Some(rect(
+                st.scale,
                 bar.get_x(),
                 bar.get_y(),
                 bar.get_width(),
@@ -1627,6 +1661,7 @@ impl<H: Host> Osd<H> {
             {
                 let card = self.ui.global::<NavCardBox<'_>>();
                 return Some(rect(
+                    st.scale,
                     card.get_x(),
                     card.get_y(),
                     card.get_width(),
@@ -1637,6 +1672,7 @@ impl<H: Host> Osd<H> {
         }
         let bar = self.ui.global::<VolumeBar<'_>>();
         Some(rect(
+            st.scale,
             bar.get_x(),
             bar.get_y(),
             bar.get_width(),
@@ -1736,12 +1772,18 @@ fn push(buffer: &[Rgb565Pixel], stride: usize, part: Part, surface: &mut dyn Sur
     true
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+/// A rectangle of the screens, at `scale`, as the panel's pixels it
+/// covers (outward to whole pixels).
+fn rect(scale: f32, x: f32, y: f32, width: f32, height: f32) -> Rect {
+    let x0 = (x * scale).floor().max(0.0);
+    let y0 = (y * scale).floor().max(0.0);
+    let x1 = ((x + width) * scale).ceil().max(x0);
+    let y1 = ((y + height) * scale).ceil().max(y0);
     Rect {
-        x: x.max(0.0) as u32,
-        y: y.max(0.0) as u32,
-        width: width.max(0.0) as u32,
-        height: height.max(0.0) as u32,
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
     }
 }
 

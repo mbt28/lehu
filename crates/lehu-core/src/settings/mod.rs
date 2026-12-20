@@ -70,6 +70,36 @@ pub enum RouteBy {
     Shortest,
 }
 
+/// How large the screens are drawn (Settings > Video > Screen size): one
+/// factor for everything, text and keys too. Auto takes the largest that
+/// the panel fits, so a denser panel gets larger screens rather than
+/// smaller ones; a size the panel can't fit is taken down to one it can.
+/// Read when LEHU starts.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiSize {
+    #[default]
+    Auto,
+    /// 1:1, as laid out for 800 x 480 (1600 x 600 wide).
+    Normal,
+    /// A quarter larger.
+    Large,
+    /// Half as large again.
+    Larger,
+}
+
+impl UiSize {
+    /// The factor asked for; None for Auto.
+    pub fn factor(self) -> Option<f32> {
+        match self {
+            UiSize::Auto => None,
+            UiSize::Normal => Some(1.0),
+            UiSize::Large => Some(1.25),
+            UiSize::Larger => Some(1.5),
+        }
+    }
+}
+
 /// The position arrow's size on the display's hardware cursor.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -164,6 +194,7 @@ pub struct Display {
     pub rotate: Rotate,
     pub night_mode: NightMode,
     pub left_hand_drive: bool,
+    pub ui_size: UiSize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -560,6 +591,7 @@ impl Default for Display {
             rotate: Rotate::None,
             night_mode: NightMode::Auto,
             left_hand_drive: true,
+            ui_size: UiSize::Auto,
         }
     }
 }
