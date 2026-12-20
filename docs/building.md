@@ -31,6 +31,22 @@ On a Buildroot image, the external tree in
 its settings, init script and permissions; on a Yocto image, the layer in
 [packaging/yocto](../packaging/yocto) does the same.
 
+### A processor's own instructions
+
+The repository's build is generic for each architecture: a binary runs on
+every board of it. An image for one known processor may add that
+processor's own instructions in its package, never in the repository's
+Cargo configuration. For a T-Head C906 (Allwinner D1s, F133):
+
+```sh
+export RUSTFLAGS="-C target-feature=+xtheadba,+xtheadbb,+xtheadbs,+xtheadcondmov,+xtheadmemidx,+xtheadmempair,+xtheadmac"
+cargo build --release --target riscv64gc-unknown-linux-gnu
+```
+
+Measured on a D1s (December 2026): a turned map picture takes about 5 %
+less time; video and sound are unchanged. Such a binary stops with an
+illegal instruction on any other RISC-V processor.
+
 ## Raspberry Pi
 
 On Raspberry Pi OS (64-bit, Trixie), with Rust from
