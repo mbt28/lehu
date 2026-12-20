@@ -783,7 +783,7 @@ impl AppHost {
     }
 
     pub fn camera_key(&self) -> u32 {
-        self.settings.camera.key
+        self.settings.camera.switch_key()
     }
 
     /// The map's screen is up: the loop should show the map.

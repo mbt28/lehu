@@ -281,7 +281,13 @@ pub fn run(
     }
     let has_pointer = display.as_ref().is_some_and(|d| d.has_pointer());
     input_config.mouse &= has_pointer;
-    let mut camera_key = settings.camera.key;
+    let mut camera_key = settings.camera.switch_key();
+    if camera_key != settings.camera.key {
+        log::warn!(
+            "camera: key {} moves around the screens: not used as the camera key",
+            settings.camera.key
+        );
+    }
     // The audio runs for the program's lifetime, shared by the screens and
     // the sessions. The protocols' state (pairings, identities) lives
     // beside the user's settings file.

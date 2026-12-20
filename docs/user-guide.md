@@ -141,7 +141,9 @@ phone and the search share one radio.
 Settings › Video › **Camera** shows the composite camera full screen, with
 a column for the input, the video standard and the picture levels (each
 input keeps its own). A key learned under **Camera key** switches to the
-camera and back from anywhere, including from the phone's video. **Fast
+camera and back from anywhere, including from the phone's video. Keys
+that move around the screens (the arrows, Enter, OK, Esc, Back, the mouse
+buttons) are never taken: they keep doing their own job. **Fast
 switch** keeps the phone's video ready behind the camera, where memory
 allows, so the way back is instant.
 

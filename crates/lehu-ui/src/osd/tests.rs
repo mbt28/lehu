@@ -845,6 +845,11 @@ fn settings_and_links_reach_the_screens_on_change() {
     assert!(b.get_link_bt());
     assert_eq!(b.get_camera_key_label().as_str(), "F12");
     assert!(b.get_camera_fastswitch());
+    // Enter, set by mistake, is no camera key: it moves around the screens.
+    osd.host_mut().settings.camera.key = 28;
+    tick(&mut osd);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_camera_key_label().as_str(), "None");
     assert_eq!(b.get_fps_label().as_str(), "30 fps");
     assert_eq!(b.get_night_label().as_str(), "Auto");
     assert_eq!(b.get_volume_label().as_str(), "60%");

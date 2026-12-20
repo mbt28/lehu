@@ -395,6 +395,34 @@ pub struct Camera {
     pub inputs: Vec<CameraInput>,
 }
 
+impl Camera {
+    /// The key that switches to the camera and back, 0 for none: `key`,
+    /// unless it is one that moves around the screens, which would then
+    /// switch instead of doing its job (Enter set by mistake made every
+    /// press and mouse click open the camera).
+    pub fn switch_key(&self) -> u32 {
+        if navigation_key(self.key) {
+            0
+        } else {
+            self.key
+        }
+    }
+}
+
+/// The keys that move around the screens, as Linux key codes: the arrows,
+/// Enter, OK, Select, Space, Esc, Back, Backspace, Home and Menu, and the
+/// mouse and gamepad buttons that stand for them. Never the camera key.
+const NAVIGATION_KEYS: &[u32] = &[
+    1, 14, 28, 57, 96, 102, 103, 105, 106, 108, 127, 139, 158, 172, 352, 353, // keys
+    272, 273, 274, // mouse: left, right, middle
+    304, 305, 315, 316, 544, 545, 546, 547, // gamepad: south, east, start, mode, d-pad
+];
+
+/// Does this key move around the screens?
+pub fn navigation_key(code: u32) -> bool {
+    NAVIGATION_KEYS.contains(&code)
+}
+
 /// The offline map: tiles drawn on a PC by scripts/map-tiles.py.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]

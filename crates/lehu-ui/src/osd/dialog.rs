@@ -48,7 +48,8 @@ pub(super) fn prompt_kind_id(kind: PromptKind) -> i32 {
 }
 
 const HINT_CAMERA_KEY: &str = "Press the key on the Bluetooth keyboard that should switch to \
-                               the camera and back. Esc cancels.";
+                               the camera and back. Keys that move around the screens (the \
+                               arrows, Enter, Esc) cannot be used. Esc cancels.";
 const HINT_REBOOT: &str = "LEHU closes, then the head unit starts again.";
 const HINT_SHUTDOWN: &str = "LEHU closes and the head unit stops. It starts again when its \
                              power is switched off and on.";

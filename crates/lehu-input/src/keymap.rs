@@ -81,6 +81,13 @@ pub fn volume_key(code: u16) -> Option<VolumeKey> {
     }
 }
 
+/// A key that moves around the screens (after `normalize`: the mouse and
+/// gamepad buttons that stand for one too). Never learned as the camera
+/// key, and never the camera key if the settings hold one.
+pub fn navigates(code: u16) -> bool {
+    nav_key(normalize(code)).is_some()
+}
+
 /// The navigation meaning of a key on the screens.
 pub fn nav_key(code: u16) -> Option<Nav> {
     Some(match code {

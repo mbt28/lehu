@@ -220,7 +220,7 @@ impl<H: Host> State<H> {
                 self.dialog_dirty = true;
             }
         }
-        let camera_key = self.host.settings().camera.key;
+        let camera_key = self.host.settings().camera.switch_key();
         if Some(camera_key) != self.p_camera_key {
             self.p_camera_key = Some(camera_key);
             key_name(&mut self.scratch, camera_key);

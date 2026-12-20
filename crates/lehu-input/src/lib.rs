@@ -221,7 +221,7 @@ impl Config {
             invert_y: s.touch.invert_y,
             rotate: lehu_core::rotate::Rotate::None,
             // Key codes fit; anything larger is no key and means none.
-            camera_key: u16::try_from(s.camera.key).unwrap_or(0),
+            camera_key: u16::try_from(s.camera.switch_key()).unwrap_or(0),
             route: Route::Screens,
             mouse: s.mouse.enabled,
             panel: (800, 480),
