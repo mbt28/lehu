@@ -105,6 +105,34 @@ fn night_from_day_darkens_the_land_and_keeps_the_roads_lighter() {
 }
 
 #[test]
+fn a_regions_night_pack_is_shown_at_night_as_it_is() {
+    let dir = temp("night-pack");
+    std::fs::write(dir.join("map.toml"), META_JPG).unwrap();
+    let day = [((3, 1, 2), png_bytes([255, 255, 255]))];
+    let night = [((3, 1, 2), png_bytes([90, 96, 104]))];
+    std::fs::write(dir.join("tiles.pmtiles"), pmtiles(&day, 0)).unwrap();
+    // Without the night pack there are no night tiles.
+    assert!(TileSet::open(&dir).unwrap().night().is_none());
+    std::fs::write(dir.join("tiles-night.pmtiles"), pmtiles(&night, 0)).unwrap();
+    let set = TileSet::open(&dir).unwrap();
+    let dark = set.night().expect("the night pack").unwrap();
+    assert_eq!(dark.land, crate::nv12::NIGHT_LAND);
+    let mut t = Tiles::new(set, Some(dark), None);
+    assert!(t.set_night(true));
+    let (canvas, pitch, chroma) = compose_row(&mut t);
+    let at = |x, y| nv12_at(&canvas, pitch, chroma, x, y);
+    // The night tile as it was drawn, and the night's land beside it:
+    // nothing made from the day tile.
+    assert_eq!(at(256 + 100, 100), ycc([90, 96, 104]));
+    assert_eq!(at(10, 10), ycc(crate::nv12::NIGHT_LAND));
+    // A night pack that will not open says so.
+    std::fs::write(dir.join("tiles-night.pmtiles"), b"PMTiles").unwrap();
+    let set = TileSet::open(&dir).unwrap();
+    assert!(set.night().unwrap().unwrap_err().contains("tiles-night"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn without_night_tiles_night_is_made_from_the_days() {
     let dir = temp("night-lut");
     std::fs::write(dir.join("map.toml"), crate::tests::META).unwrap();

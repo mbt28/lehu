@@ -21,6 +21,10 @@ use std::sync::Mutex;
 /// The tiles' file in a region folder.
 pub const FILE: &str = "tiles.pmtiles";
 
+/// The night tiles' file in a region's folder, beside the day's: the
+/// same tiles in the night's colours (`scripts/map-region.py`).
+pub const NIGHT_FILE: &str = "tiles-night.pmtiles";
+
 const HEADER: usize = 127;
 /// The header and the root directory lie within this many bytes.
 const ROOT_SPAN: usize = 16384;

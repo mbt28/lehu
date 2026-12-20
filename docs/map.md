@@ -448,9 +448,13 @@ only over towns.
 | `hungary` | 8-14 over the extract, 15-16 over Budapest and every city or town of 50,000 people or more |
 | `auto` | 8-14 over the extract, 15-16 round every place tagged city or town with 50,000 people or more |
 
-Luxembourg takes about three and a half minutes on two cores and makes
-33.8 MB: the tiles 26.3 MB (4,289 tiles), the names 0.3 MB, the road data
-7.2 MB.
+Luxembourg takes about five minutes on three cores and makes
+86.8 MB: the day tiles 45.5 MB (4,289 tiles), the night tiles 30.3 MB,
+the names 0.3 MB, the road and place data 10.6 MB. The tiles are JPEGs of quality 92 (`--quality`): at
+80 they are 26.3 MB, and the roads and lines get a blotchy fringe, wrong
+by more than 16 levels in 14 % of a city tile's pixels against 1.5 % at
+92. The head unit decodes either in the same time (1.5 ms a tile on a
+D1s).
 
 `scripts/map-tiles.py` can also be run alone. It writes
 `<out>/<z>/<x>/<y>.jpg` (256 x 256 baseline JPEGs) and `<out>/map.toml`;
@@ -463,8 +467,11 @@ The tiles are drawn by the script, never fetched from OpenStreetMap's tile
 servers: their usage policy forbids offline use. The drawing is plain:
 land use, water, buildings, roads and railways, with the names of streets
 and places in LEHU's own font. At night (Settings, Night) the map is dark
-with light names, made on the head unit from the day tiles: there is no
-second set to build or copy ([below](#night-from-the-day-tiles)).
+with light names: the same tiles drawn again in the night's colours, a
+second pack in the region's folder (`tiles-night.pmtiles`). A region
+built without it (`map-region.py --no-night`) is half the size, and its
+night map is made on the head unit from the day tiles
+([below](#night-from-the-day-tiles)), which shows in the roads' edges.
 
 ## Names
 
@@ -507,6 +514,7 @@ scripts here.
   map.toml             the region: name, zooms, area, data version, OSM date,
                        preset, the size and sha256 of each file
   tiles.pmtiles        the tiles (PMTiles v3, JPEG, nothing compressed)
+  tiles-night.pmtiles  the same tiles in the night's colours
   labels.pack          the names LEHU draws (an index and the blocks)
   roads.bin            the road network
   cameras.bin          the speed cameras, for that roads.bin
@@ -519,14 +527,14 @@ What navigation needs, and where it comes from, for Luxembourg:
 
 | Data | Used for | Made by | On the card | Size |
 |---|---|---|---|---|
-| Map tiles | the map | `scripts/map-tiles.py` (via `map-region.py`) | `tiles.pmtiles` | 26.3 MB (z8-14, z15-16 over the city) |
+| Map tiles | the map | `scripts/map-tiles.py` (via `map-region.py`) | `tiles.pmtiles` | 45.5 MB (z8-14, z15-16 over the city) |
 | Names | street and place names LEHU draws | `map-tiles.py --labels data` | `labels.pack` | 0.3 MB |
 | Road network | routing, turns, speed limits, motorways | `scripts/map-graph.py` | `roads.bin` | 7.0 MB |
 | Places | Go to's search, house numbers; fuel, parking, charging | `scripts/map-graph.py` | `places.bin` | 0.5 MB |
 | Speed cameras | the camera warning | `scripts/map-graph.py` | `cameras.bin`, tied to its roads.bin | 1 kB, 39 cameras |
 | Voice clips | spoken prompts | `scripts/voice-clips.py` (Piper) | `/maps/voice/<voice>/*.wav` | 2.8 MB a voice |
 | Region description | versions, checks, where to open | `scripts/map-region.py` | `map.toml` | 1 KB |
-| Night tiles | the map at night | made on the head unit from the day tiles | none | 0 |
+| Night tiles | the map at night | `scripts/map-tiles.py --night` (via `map-region.py`) | `tiles-night.pmtiles` | 30.3 MB |
 | Test drive | a fake position on the bench | `scripts/route-gpx.py` | anywhere, `map.fake-track` | 33 KB |
 | Source extract | the PC tools' input only | Geofabrik `.osm.pbf` | never | 48 MB |
 
@@ -823,7 +831,8 @@ against the upright one.
 
 ## Night from the day tiles
 
-A region has only day tiles. At night each tile is turned into a night
+A region built without night tiles has only day tiles. At night each tile
+is then turned into a night
 one as it is decoded, once, before it is kept. A few tables built from
 the land's colour do it, integers only: the land becomes a dark
 blue-grey; what is lighter than the land by day (white roads) much
