@@ -104,6 +104,8 @@ pub struct TestHost {
     /// takes the next stage queued (Finding while there is none).
     pub map_can_search: bool,
     pub map_names: Vec<Destination>,
+    /// What `map_next_letters` answers.
+    pub map_letters: Option<u32>,
     pub map_recent: Vec<Destination>,
     pub map_found: Vec<Destination>,
     /// The places of each kind there are, nearest first.
@@ -207,6 +209,7 @@ impl TestHost {
             map_camera: None,
             map_can_search: false,
             map_names: Vec::new(),
+            map_letters: None,
             map_recent: Vec::new(),
             map_found: Vec::new(),
             map_nearby: Vec::new(),
@@ -624,6 +627,10 @@ impl Host for TestHost {
 
     fn map_destinations(&self) -> &[Destination] {
         &self.map_found
+    }
+
+    fn map_next_letters(&self) -> Option<u32> {
+        self.map_letters
     }
 
     fn map_go(&mut self, index: usize) {

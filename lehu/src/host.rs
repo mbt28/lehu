@@ -294,6 +294,8 @@ pub struct AppHost {
     map_regions_gen: u32,
     map_found: Vec<Found>,
     map_dests: Vec<Destination>,
+    /// What Go to's keyboard may type next (see `map_next_letters`).
+    map_letters: Option<u32>,
     map_finding: Option<Finding>,
     /// The route being found is shown whole once found; and the one shown.
     map_finding_preview: bool,
@@ -456,6 +458,7 @@ impl AppHost {
             map_regions_gen: 0,
             map_found: Vec::new(),
             map_dests: Vec::new(),
+            map_letters: None,
             map_finding: None,
             map_finding_preview: false,
             map_preview: None,
@@ -2294,6 +2297,7 @@ impl Host for AppHost {
                 .map_or_else(Vec::new, |r| r.search(query, near, MAP_RESULTS))
         };
         self.map_dests = self.map_found.iter().map(destination).collect();
+        self.map_letters = self.map_router.as_ref().and_then(|r| r.next_letters(query));
     }
 
     /// Go to's list filled with the `limit` nearest points of interest of
@@ -2306,6 +2310,7 @@ impl Host for AppHost {
             _ => Vec::new(),
         };
         self.map_dests = self.map_found.iter().map(destination).collect();
+        self.map_letters = None;
     }
 
     fn map_can_find(&self, kind: Nearby) -> bool {
@@ -2316,6 +2321,10 @@ impl Host for AppHost {
 
     fn map_destinations(&self) -> &[Destination] {
         &self.map_dests
+    }
+
+    fn map_next_letters(&self) -> Option<u32> {
+        self.map_letters
     }
 
     fn map_go(&mut self, index: usize) {

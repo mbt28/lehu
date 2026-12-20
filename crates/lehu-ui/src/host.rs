@@ -665,6 +665,13 @@ pub trait Host {
     fn map_destinations(&self) -> &[Destination] {
         &[]
     }
+    /// The letters that may come next after the last search's text and
+    /// still find something, for Go to's keyboard to light only them: bit
+    /// n is the letter a + n. None to leave every key lit (nothing to tell
+    /// by, or a number typed).
+    fn map_next_letters(&self) -> Option<u32> {
+        None
+    }
     /// There are places of this kind to find the nearest of.
     fn map_can_find(&self, _kind: Nearby) -> bool {
         false

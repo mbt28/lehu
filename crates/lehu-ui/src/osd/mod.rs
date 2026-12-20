@@ -536,6 +536,9 @@ struct State<H> {
     dest_typing: bool,
     dest_busy: bool,
     dest_error: bool,
+    /// The letters drawn faint on Go to's keyboard (bit n: a + n), as last
+    /// set.
+    dest_off: u32,
     /// Go to chooses Home or Work rather than going somewhere.
     dest_choose: Option<MapSlot>,
     /// The nearest of this kind are listed, in the recent ones' place.
@@ -753,6 +756,7 @@ impl<H: Host> State<H> {
             dest_typing: false,
             dest_busy: false,
             dest_error: false,
+            dest_off: 0,
             dest_choose: None,
             dest_near: None,
             dest_rows: Rc::new(VecModel::default()),

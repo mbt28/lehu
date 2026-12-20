@@ -331,6 +331,11 @@ export global Bridge {
     in property <bool> dest-choosing;         // a pick keeps the place rather than drives there
     in property <bool> dest-typing;           // the keyboard is up; else the list
     in property <string> dest-query;          // what is typed
+    // The letters that would find nothing after it, by the keyboard's
+    // letter rows (q-p, a-l, z-m): drawn faint and not pressed.
+    in property <[bool]> dest-off1;
+    in property <[bool]> dest-off2;
+    in property <[bool]> dest-off3;
     in property <string> dest-note;           // the header: "Go to", "Finding the route", why none
     in property <bool> dest-error;            // the note says why there is no route
     in property <string> dest-caption;        // over the list: "Recent", "No match"; "" none
@@ -3174,17 +3179,18 @@ component OskKey inherits Rectangle {
     in property <float> weight: 1;
     in property <bool> focused; // the keyboard ring is on this key
     in property <bool> big;     // a character on a wide panel's keyboard: larger
+    in property <bool> off;     // can't lead anywhere: flat, faint, not pressed
     callback pressed;
     horizontal-stretch: root.weight;
     border-radius: 8px;
-    background: ta.pressed ? Theme.surface2 : Theme.surface;
+    background: root.off ? Theme.bar : ta.pressed ? Theme.surface2 : Theme.surface;
     border-width: root.focused ? 3px : 0px;
     border-color: Theme.focus;
-    ta := TouchArea { clicked => { root.pressed(); } }
+    ta := TouchArea { enabled: !root.off; clicked => { root.pressed(); } }
     // Both sizes have their glyphs from the rows' texts.
     Text {
         text: root.label;
-        color: Theme.text;
+        color: root.off ? Theme.surface2 : Theme.text;
         font-size: root.big ? 28px : 20px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -3958,6 +3964,11 @@ component ScreenMap inherits Rectangle {
 // ?123, the comma, Space, the full stop and OK. Its ring is Osk's.
 component OskKeys inherits VerticalLayout {
     in property <string> ok-label: "OK";
+    // The letters that can't be typed, row by row in the letter rows'
+    // order (Go to's: only those that still find something stay lit).
+    in property <[bool]> off1;
+    in property <[bool]> off2;
+    in property <[bool]> off3;
     // On a wide panel: larger characters, a little more between the keys.
     property <bool> big: Screen.wide;
     property <length> gap: Screen.wide ? 8px : 6px;
@@ -3968,6 +3979,7 @@ component OskKeys inherits VerticalLayout {
         for k[i] in Osk.r1: OskKey {
             label: k;
             big: root.big;
+            off: !Osk.symbols && root.off1[i];
             focused: Osk.row == 1 && Osk.col == i;
             pressed => { Bridge.osk-key(k); }
         }
@@ -3977,6 +3989,7 @@ component OskKeys inherits VerticalLayout {
         for k[i] in Osk.r2: OskKey {
             label: k;
             big: root.big;
+            off: !Osk.symbols && root.off2[i];
             focused: Osk.row == 2 && Osk.col == i;
             pressed => { Bridge.osk-key(k); }
         }
@@ -3991,6 +4004,7 @@ component OskKeys inherits VerticalLayout {
         for k[i] in Osk.r3: OskKey {
             label: k;
             big: root.big;
+            off: !Osk.symbols && root.off3[i];
             focused: Osk.row == 3 && Osk.col == Osk.r3-first + i;
             pressed => { Bridge.osk-key(k); }
         }
@@ -4045,6 +4059,9 @@ component OskKeys inherits VerticalLayout {
 component TypePane inherits VerticalLayout {
     in property <string> text;
     in property <string> ok-label: "OK";
+    in property <[bool]> off1;
+    in property <[bool]> off2;
+    in property <[bool]> off3;
     spacing: Theme.gap;
     HorizontalLayout {
         height: 64px;
@@ -4066,7 +4083,7 @@ component TypePane inherits VerticalLayout {
         }
         OskKey { label: "Cancel"; width: 140px; focused: Osk.row == 0; pressed => { Bridge.osk-cancel(); } }
     }
-    OskKeys { ok-label: root.ok-label; }
+    OskKeys { ok-label: root.ok-label; off1: root.off1; off2: root.off2; off3: root.off3; }
 }
 
 // Keys and their ring positions follow Osk (row, col) -- keep the two in step.
@@ -4214,6 +4231,9 @@ component ScreenDest inherits Rectangle {
                 width: root.width >= 1400px ? 980px : root.width - 36px - 360px;
                 text: Bridge.dest-query;
                 ok-label: "List";
+                off1: Bridge.dest-off1;
+                off2: Bridge.dest-off2;
+                off3: Bridge.dest-off3;
             }
             Flickable {
                 content-height: found.preferred-height;
@@ -4288,7 +4308,12 @@ component ScreenDest inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        OskKeys { ok-label: "List"; }
+        OskKeys {
+            ok-label: "List";
+            off1: Bridge.dest-off1;
+            off2: Bridge.dest-off2;
+            off3: Bridge.dest-off3;
+        }
     }
     if !Bridge.dest-typing: ListPage {
         width: 100%;

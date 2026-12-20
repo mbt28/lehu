@@ -577,7 +577,12 @@ fn shots() {
     s.bridge().invoke_dest_type();
     s.tick();
     s.save("76-go-to-typing");
+    // After "kirch" only b leads anywhere (Kirchberg, Kirchbierg): the
+    // other letters faint.
     for c in "kirch".chars() {
+        if c == 'h' {
+            s.osd.host_mut().map_letters = Some(1 << (b'b' - b'a'));
+        }
         s.bridge().invoke_osk_key(c.to_string().into());
         s.tick();
     }

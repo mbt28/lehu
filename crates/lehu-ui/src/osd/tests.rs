@@ -3311,6 +3311,61 @@ fn dest_rows(osd: &Osd<TestHost>, top: bool) -> Vec<String> {
 }
 
 #[test]
+fn go_to_lights_only_the_letters_that_still_find_something() {
+    let mut host = with_names();
+    // Only g and k lead anywhere.
+    host.map_letters = Some(1 << (b'g' - b'a') | 1 << (b'k' - b'a'));
+    let mut osd = osd(host);
+    goto(&mut osd, MAP);
+    br(&osd).invoke_map_menu(true);
+    tick(&mut osd);
+    br(&osd).invoke_map_menu_pick(2);
+    tick(&mut osd);
+    assert!(br(&osd).get_dest_typing());
+    let off = |row: slint::ModelRc<bool>| -> String {
+        row.iter().map(|f| if f { '.' } else { '#' }).collect()
+    };
+    assert_eq!(off(br(&osd).get_dest_off1()), "..........");
+    assert_eq!(off(br(&osd).get_dest_off2()), "....#..#.");
+    assert_eq!(off(br(&osd).get_dest_off3()), ".......");
+    // A faint letter is not typed, tapped or on a keyboard, in either case.
+    br(&osd).invoke_osk_key("x".into());
+    tick(&mut osd);
+    typed(&mut osd, 'Q');
+    assert_eq!(prop!(osd, get_dest_query), "");
+    assert!(
+        !osd.host()
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::MapSearch(q) if !q.is_empty()))
+    );
+    // The knob's ring passes over them: g, then k.
+    let osk = |osd: &Osd<TestHost>| {
+        let k = osd.ui.global::<crate::Osk<'_>>();
+        (k.get_row(), k.get_col())
+    };
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(osk(&osd), (2, 4));
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(osk(&osd), (2, 7));
+    press(&mut osd, OsdKey::Prev);
+    assert_eq!(osk(&osd), (2, 4));
+    // A lit one is, and the next search says anew what is lit.
+    osd.host_mut().map_letters = None;
+    br(&osd).invoke_osk_key("G".into());
+    tick(&mut osd);
+    assert_eq!(prop!(osd, get_dest_query), "G");
+    assert_eq!(off(br(&osd).get_dest_off2()), "#########");
+    // Digits and symbols are never faint.
+    osd.host_mut().map_letters = Some(0);
+    br(&osd).invoke_osk_key("a".into());
+    tick(&mut osd);
+    br(&osd).invoke_osk_key("5".into());
+    tick(&mut osd);
+    assert_eq!(prop!(osd, get_dest_query), "Ga5");
+}
+
+#[test]
 fn go_to_types_a_destination_and_drives_there() {
     use crate::host::RouteStage;
     let mut osd = osd(with_names());

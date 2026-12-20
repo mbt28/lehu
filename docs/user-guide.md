@@ -24,7 +24,9 @@ Five tiles:
   Go to, Home, Work, Route, Voice, and Stop route while a route is driven.
   Go to offers the recent destinations, one tap each, the nearest fuel,
   parking or charging, or a keyboard to type a street or a place, with the
-  two best matches over it (List shows them all). A tap on one finds the
+  two best matches over it (List shows them all). Only the letters that
+  can still lead to a street or a place stay lit; the others are faint,
+  can't be pressed, and the knob's ring passes over them. A tap on one finds the
   route on the head unit and shows it whole for a few seconds, with Start
   and Cancel (the knob's click starts, Back cancels; left alone it starts
   by itself), then guides along it. Home and Work, once chosen, are one
