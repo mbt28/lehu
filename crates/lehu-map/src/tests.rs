@@ -2295,6 +2295,203 @@ fn turn_bench() {
     }
 }
 
+/// Where a turned frame's time goes, on the machine this runs on: the
+/// whole frame, then the same loop with one of its parts taken away, and
+/// the memory alone. Of tiles made up here, so it needs no map:
+/// `cargo test -p lehu-map turn_split -- --ignored --nocapture`.
+///
+/// - "sampling one pixel": every step is nought, so each sample reads
+///   the same byte: the loop and the frame's writes, no tile read from
+///   memory.
+/// - "into one row": the rows lie on each other (a pitch of nought), so
+///   the tiles are read as for the frame and nothing is spread over it.
+/// - "no tiles": every run is filled with the land's colour: the writes
+///   and the loop round the runs.
+#[test]
+#[ignore]
+fn turn_split() {
+    use lehu_core::rotate::Rotate;
+    use std::hint::black_box;
+    use std::time::Instant;
+    let best = |f: &mut dyn FnMut()| {
+        let mut b = f64::MAX;
+        for _ in 0..4 {
+            let t = Instant::now();
+            f();
+            b = b.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        b
+    };
+    let (w, hgt) = (864u32, 528u32);
+    // LEHU_BENCH_PITCH: the rows that far apart instead of the width (a
+    // multiple of a cache line, to see what whole lines are worth). The
+    // frame begins on a line of 64 bytes either way.
+    let pitch = std::env::var("LEHU_BENCH_PITCH")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(w as usize);
+    let chroma = pitch * hgt as usize;
+    let bytes = chroma + chroma / 2;
+    let mut store = vec![0u8; bytes + 64];
+    let skip = store.as_ptr().align_offset(64);
+    let out = &mut store[skip..skip + bytes];
+    let mut seed = 0x2545_f491u32;
+    let made: Vec<Box<[u8]>> = (0..49)
+        .map(|_| {
+            (0..crate::tiles::TILE_BYTES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let grid = |tiles: bool| nv12::Grid {
+        tiles: made.iter().map(|t| tiles.then_some(&t[..])).collect(),
+        cols: 7,
+        rows: 7,
+        side: 256,
+        land: (200, 128, 128),
+        swapped: false,
+        turn: Rotate::None,
+    };
+    let (full, empty) = (grid(true), grid(false));
+    let origin = (896i64 << 16, 896i64 << 16);
+    let anchor = (432i64, 331i64);
+    // The angles, `LEHU_BENCH_ANGLES=0,5,10` for others.
+    let angles: Vec<f64> = std::env::var("LEHU_BENCH_ANGLES")
+        .ok()
+        .map(|v| v.split(',').filter_map(|a| a.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![0.0, 20.0, 45.0]);
+    for degrees in angles {
+        let r = degrees.to_radians();
+        let h = ((r.sin() * 65536.0) as i64, (-r.cos() * 65536.0) as i64);
+        let (across, down) = ((-h.1, h.0), (-h.0, -h.1));
+        let block = nv12::block_for(across);
+        let turn = |grid: &nv12::Grid<'_>,
+                    out: &mut [u8],
+                    pitch: usize,
+                    chroma: usize,
+                    across: (i64, i64),
+                    down: (i64, i64)| {
+            best(&mut || {
+                nv12::rotate_blocks(
+                    grid,
+                    out,
+                    pitch,
+                    chroma,
+                    (w, hgt),
+                    origin,
+                    anchor,
+                    across,
+                    down,
+                    block,
+                    nv12::Colour::Whole,
+                    Rotate::None,
+                );
+            })
+        };
+        let whole = turn(&full, out, pitch, chroma, across, down);
+        let one_pixel = turn(&full, out, pitch, chroma, (0, 0), (0, 0));
+        let mut row = vec![0u8; 2 * pitch];
+        let one_row = turn(&full, &mut row, 0, pitch, across, down);
+        let neither = turn(&full, &mut row, 0, pitch, (0, 0), (0, 0));
+        let no_tiles = turn(&empty, out, pitch, chroma, across, down);
+        let no_tiles_one_row = turn(&empty, &mut row, 0, pitch, across, down);
+        // And by the block's width, up to the widest there is.
+        let mut by_block = String::new();
+        for wide in [32usize, 64, 96, 128, 192, 256, 384, 512, 864] {
+            if wide > nv12::BLOCK_MAX {
+                continue;
+            }
+            let ms = best(&mut || {
+                nv12::rotate_blocks(
+                    &full,
+                    out,
+                    pitch,
+                    chroma,
+                    (w, hgt),
+                    origin,
+                    anchor,
+                    across,
+                    down,
+                    wide,
+                    nv12::Colour::Whole,
+                    Rotate::None,
+                );
+            });
+            by_block += &format!(" {wide}: {ms:.1}");
+        }
+        println!("by block at {degrees:>4.1} deg:{by_block}");
+        println!(
+            "pitch {pitch}: turn {w}x{hgt} at {degrees:>4.1} deg, block {block}: {whole:.1} ms whole; {one_pixel:.1} sampling one pixel; {one_row:.1} into one row; {neither:.1} both; {no_tiles:.1} no tiles; {no_tiles_one_row:.1} no tiles into one row"
+        );
+    }
+    // The memory alone: the frame's bytes read, written and copied.
+    let src = vec![7u8; bytes];
+    let copy = best(&mut || out.copy_from_slice(black_box(&src)));
+    let fill = best(&mut || black_box(&mut out[..]).fill(9));
+    let read = best(&mut || {
+        let mut sum = 0u32;
+        for c in src.as_chunks::<4>().0 {
+            sum = sum.wrapping_add(u32::from_ne_bytes(*c));
+        }
+        black_box(sum);
+    });
+    // A byte of each cache line: what the lines alone cost.
+    let lines = best(&mut || {
+        let mut sum = 0u32;
+        for c in src.as_chunks::<32>().0 {
+            sum = sum.wrapping_add(u32::from(c[0]));
+        }
+        black_box(sum);
+    });
+    println!(
+        "{} KB: copied {copy:.1} ms, filled {fill:.1}, read by words {read:.1}, a byte of each 32 {lines:.1}",
+        bytes / 1024
+    );
+    // The frame written as the loop writes it, a block of columns at a
+    // time, each row's part one after the other: by words, in bursts of
+    // eight words from a row of its own, and by bytes.
+    for block in [32usize, 96, 256, 864] {
+        let words = best(&mut || {
+            for c0 in (0..w as usize).step_by(block) {
+                let n = block.min(w as usize - c0);
+                for y in 0..hgt as usize * 3 / 2 {
+                    let at = y * pitch + c0;
+                    for c in out[at..at + n].as_chunks_mut::<4>().0 {
+                        *c = black_box(0x0102_0304u32).to_ne_bytes();
+                    }
+                }
+            }
+        });
+        let from_row = best(&mut || {
+            let line = [5u8; 864];
+            for c0 in (0..w as usize).step_by(block) {
+                let n = block.min(w as usize - c0);
+                for y in 0..hgt as usize * 3 / 2 {
+                    let at = y * pitch + c0;
+                    out[at..at + n].copy_from_slice(black_box(&line[..n]));
+                }
+            }
+        });
+        let by_bytes = best(&mut || {
+            for c0 in (0..w as usize).step_by(block) {
+                let n = block.min(w as usize - c0);
+                for y in 0..hgt as usize * 3 / 2 {
+                    let at = y * pitch + c0;
+                    for b in &mut out[at..at + n] {
+                        *b = black_box(3u8);
+                    }
+                }
+            }
+        });
+        println!(
+            "written in blocks of {block} columns: {words:.1} ms by words, {from_row:.1} copied from a row, {by_bytes:.1} by bytes"
+        );
+    }
+}
+
 /// What each step of getting a tile costs on this machine (cross-built for
 /// the board, it says what the chip there does):
 /// `LEHU_MAP_DIR=<region> cargo test -p lehu-map decode_bench -- --ignored --nocapture`.

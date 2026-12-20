@@ -1194,8 +1194,9 @@ pub fn swap_tile(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// The widest block of columns turned at once (`block_for`).
-const BLOCK_MAX: usize = 256;
+/// The widest block of columns turned at once (`block_for`): a narrower
+/// picture is turned a whole row at a time.
+pub(crate) const BLOCK_MAX: usize = 1024;
 
 /// How many columns to turn at once, for a step `across` the picture: a
 /// block's rows are made one under the other, so the tiles' bytes a row
@@ -1216,13 +1217,20 @@ const BLOCK_MAX: usize = 256;
 ///   25).
 ///
 /// By the step's slope down the tiles, the widest block that was the
-/// quickest: 256 pixels up to 30 degrees from the tiles' rows, 192 to 40,
-/// 96 to 55, 64 to 62, then 32.
-fn block_for(across: (i64, i64)) -> usize {
+/// quickest (December 2026, a frame of 864 x 528): the whole row up to 6
+/// degrees from the tiles' rows, where a row of the picture stays on a
+/// few rows of the tiles (16 ms against 17 in blocks of 256), 512 pixels
+/// to 11, 256 to 40, 192 to 48, 96 to 55, 64 to 62, then 32. A T-Head
+/// C906, with twice the cache, agrees at the angles tried there.
+pub(crate) fn block_for(across: (i64, i64)) -> usize {
     let (along, down) = (across.0.abs(), across.1.abs());
-    if 7 * down <= 4 * along {
-        256
+    if 10 * down <= along {
+        BLOCK_MAX
+    } else if 5 * down <= along {
+        512
     } else if 6 * down <= 5 * along {
+        256
+    } else if 9 * down <= 10 * along {
         192
     } else if 7 * down <= 10 * along {
         96
@@ -1251,8 +1259,8 @@ fn block_for(across: (i64, i64)) -> usize {
 /// is looked up by a loop of its own (`luma_run`), unrolled, four samples
 /// to a word; a run across a tile's edge a word at a time.
 ///
-/// On the F1C200s a frame of 864 x 528 takes 18 ms with the map upright
-/// or upside down, 23 at 45 degrees and 25 to 27 on its side (22, 24 and
+/// On the F1C200s a frame of 864 x 528 takes 17 ms with the map upright
+/// or upside down, 22 at 45 degrees and 25 to 27 on its side (22, 24 and
 /// 31 before the block followed the angle). Some 7 ms of it is memory,
 /// which no loop gets under: 21 000 cache lines of tiles read, and the
 /// frame's 684 KB written. On its side the map is turned from swapped
@@ -2094,11 +2102,16 @@ mod line_tests {
         };
         // The same whichever way round the map is turned.
         for (degrees, block) in [
-            (0.0, 256),
-            (29.0, 256),
-            (31.0, 192),
-            (39.0, 192),
-            (45.0, 96),
+            (0.0, BLOCK_MAX),
+            (5.0, BLOCK_MAX),
+            (7.0, 512),
+            (11.0, 512),
+            (12.0, 256),
+            (39.0, 256),
+            (41.0, 192),
+            (45.0, 192),
+            (47.0, 192),
+            (49.0, 96),
             (54.0, 96),
             (58.0, 64),
             (65.0, 32),
@@ -2109,7 +2122,7 @@ mod line_tests {
             }
         }
         // A step of any length: half a pixel, two pixels.
-        assert_eq!(block_for((32768, 0)), 256);
+        assert_eq!(block_for((32768, 0)), BLOCK_MAX);
         assert_eq!(block_for((0, -131072)), 32);
     }
 
