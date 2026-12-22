@@ -13,7 +13,7 @@ use lehu_aa::frame::{Assembler, Class, Fragments, Header, parse_total};
 use lehu_aa::handoff::{self, Handoff};
 use lehu_aa::machine::{Config, Machine, Work};
 use lehu_aa::proto;
-use lehu_aa::tls::Tls;
+use lehu_aa::tls::{Suites, Tls};
 use lehu_core::poll::Wake;
 use lehu_core::queue::Queue;
 use lehu_core::settings::Settings;
@@ -132,6 +132,7 @@ fn proto_seeds() -> Vec<Vec<u8>> {
     // Two video configurations, as a board decoding both codecs offers.
     let offer = proto::Offer {
         resolution: 1,
+        max_resolution: 3,
         codecs: [
             Some(lehu_session::Codec::H264),
             Some(lehu_session::Codec::Hevc),
@@ -140,6 +141,8 @@ fn proto_seeds() -> Vec<Vec<u8>> {
         dpi: 120,
         left_hand_drive: true,
         max_unacked: 4,
+        panel: None,
+        panel_mm: None,
     };
     vec![
         proto::ServiceDiscoveryRequest {
@@ -358,7 +361,7 @@ fn aa_machine_plaintext() {
         ]
         .concat(),
     ];
-    let ctx = lehu_aa::tls::client_context(false).expect("the client context");
+    let ctx = lehu_aa::tls::client_context(Suites::AesFirst).expect("the client context");
     Target::new("aa_machine_plaintext")
         .seeds(seeds)
         .max_len(8192)
@@ -391,7 +394,7 @@ fn phone_tls() -> Tls {
 
 /// A machine past the version exchange and the TLS handshake.
 fn authenticated() -> (Rig, Tls) {
-    let mut rig = Rig::new(Tls::new(false).expect("the head unit's TLS"));
+    let mut rig = Rig::new(Tls::new(Suites::AesFirst).expect("the head unit's TLS"));
     let mut phone = phone_tls();
     rig.drain();
     rig.feed_frames(&plain_message(
@@ -617,7 +620,7 @@ fn aa_machine_tls() {
 #[test]
 fn aa_tls_handshake() {
     // A real server flight for the first ClientHello, as a seed.
-    let mut client = Tls::new(false).expect("the head unit's TLS");
+    let mut client = Tls::new(Suites::AesFirst).expect("the head unit's TLS");
     let mut hello = Vec::new();
     client.handshake(&[], &mut hello).expect("a ClientHello");
     let mut phone = phone_tls();
@@ -625,7 +628,7 @@ fn aa_tls_handshake() {
     phone
         .accept_step(&hello, &mut flight)
         .expect("the server flight");
-    let ctx = lehu_aa::tls::client_context(true).expect("the client context");
+    let ctx = lehu_aa::tls::client_context(Suites::Chacha20).expect("the client context");
     Target::new("aa_tls_handshake")
         .seed(flight)
         .seed(vec![0x16, 3, 3, 0, 0])

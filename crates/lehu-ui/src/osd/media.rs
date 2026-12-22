@@ -77,9 +77,12 @@ impl<H: Host> State<H> {
             return;
         }
         self.p_media_second = Some(second);
-        if screen == MEDIA {
+        // A wide panel's Home tile has the room for the position too, at
+        // its bar's pace.
+        if screen == MEDIA || self.wide {
+            let shown = if screen == MEDIA { at / 1000 } else { second };
             let elapsed = if m.available {
-                clock(&mut self.scratch, at / 1000)
+                clock(&mut self.scratch, shown)
             } else {
                 ""
             };

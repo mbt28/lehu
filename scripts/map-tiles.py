@@ -5,7 +5,7 @@
 
     scripts/map-tiles.py EXTRACT.osm.pbf OUT [--zoom 8-16] [--name NAME]
                          [--bbox W,S,E,N] [--area Z0-Z1:W,S,E,N ...]
-                         [--jobs N] [--quality 80] [--font FONT.ttf]
+                         [--jobs N] [--quality 92] [--font FONT.ttf]
                          [--labels draw|data|both|none] [--label-zoom 8-18]
                          [--no-tiles] [--night] [--pack [DEST]] [--pack-only]
                          [--progress]
@@ -128,14 +128,17 @@ LEISURE = {"park": "park", "garden": "park", "pitch": "park", "golf_course": "gr
 # drawn from the first entry to the last, so major roads end up on top.
 ROADS = [
     ("path", (250, 128, 114), None, 0.6, 1.2, 15),
-    ("service", (255, 255, 255), (190, 190, 190), 0.8, 3.0, 14),
-    ("minor", (255, 255, 255), (190, 190, 190), 1.0, 6.0, 12),
-    ("tertiary", (255, 255, 255), (170, 170, 170), 1.0, 8.0, 10),
-    ("secondary", (247, 250, 191), (190, 180, 120), 1.2, 9.0, 9),
-    ("primary", (252, 214, 164), (200, 150, 90), 1.4, 10.0, 8),
-    ("trunk", (249, 178, 156), (200, 110, 90), 1.6, 11.0, 6),
-    ("motorway", (232, 146, 162), (200, 90, 110), 1.8, 12.0, 6),
+    ("pedestrian", (221, 221, 232), (153, 153, 153), 0.8, 5.0, 13),
+    ("service", (255, 255, 255), (187, 187, 187), 0.8, 3.0, 14),
+    ("minor", (255, 255, 255), (187, 187, 187), 1.0, 6.0, 12),
+    ("tertiary", (255, 255, 255), (143, 143, 143), 1.0, 8.0, 10),
+    ("secondary", (247, 250, 191), (112, 125, 5), 1.2, 9.0, 9),
+    ("primary", (252, 214, 164), (160, 107, 0), 1.4, 10.0, 8),
+    ("trunk", (249, 178, 156), (200, 78, 46), 1.6, 11.0, 6),
+    ("motorway", (232, 146, 162), (220, 42, 103), 1.8, 12.0, 6),
 ]
+# A path is drawn dashed, so it does not read as a road: pixels on, off.
+PATH_DASH = (4, 3)
 HIGHWAY = {
     "motorway": "motorway", "motorway_link": "motorway",
     "trunk": "trunk", "trunk_link": "trunk",
@@ -146,10 +149,10 @@ HIGHWAY = {
     "road": "minor",
     "service": "service",
     "footway": "path", "path": "path", "cycleway": "path", "track": "path",
-    "pedestrian": "path", "steps": "path", "bridleway": "path",
+    "pedestrian": "pedestrian", "steps": "path", "bridleway": "path",
 }
 ROAD_ORDER = {r[0]: i for i, r in enumerate(ROADS)}
-RAIL = ((150, 150, 150), 1.0, 3.0, 10)
+RAIL = ((112, 112, 112), 1.0, 3.0, 10)
 WATERWAY = {"river": (1.0, 8.0, 9), "canal": (1.0, 6.0, 11), "stream": (0.6, 2.0, 13)}
 WATER = AREAS["water"][0]
 
@@ -164,7 +167,7 @@ BUCKETS = {}
 # (first zoom, last zoom, text size at 1x, priority: lower first).
 STREET_NAMES = {
     "motorway": 13, "trunk": 13, "primary": 13, "secondary": 14,
-    "tertiary": 14, "minor": 15, "service": 17, "path": 17,
+    "tertiary": 14, "minor": 15, "pedestrian": 16, "service": 17, "path": 17,
 }
 PLACES = {
     "city": (8, 14, 15, 0),
@@ -252,6 +255,7 @@ def night():
     BUILDING_EDGE = (68, 72, 82)
     colours = {
         "path": ((130, 80, 72), None),
+        "pedestrian": ((70, 74, 86), (52, 56, 64)),
         "service": ((78, 84, 94), (52, 56, 64)),
         "minor": ((88, 94, 104), (52, 56, 64)),
         "tertiary": ((100, 106, 116), (56, 60, 70)),
@@ -398,6 +402,31 @@ def index():
                 for y in range(y0, y1 + 1):
                     b.setdefault((x, y), []).append(i)
         BUCKETS[level] = b
+
+
+def dashes(points, on, off):
+    """A line (pixels) as its dashes: `on` pixels drawn, `off` left out."""
+    out, piece, left, drawn = [], [points[0]], on, True
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        seg = math.hypot(x1 - x0, y1 - y0)
+        at = 0.0
+        while seg - at > left:
+            at += left
+            p = (x0 + (x1 - x0) * at / seg, y0 + (y1 - y0) * at / seg)
+            if drawn:
+                piece.append(p)
+                out.append(piece)
+            piece = [p]
+            drawn = not drawn
+            left = on if drawn else off
+        left -= seg - at
+        if drawn:
+            piece.append((x1, y1))
+        else:
+            piece = [(x1, y1)]
+    if drawn and len(piece) > 1:
+        out.append(piece)
+    return out
 
 
 def width(lo, hi, z):
@@ -788,6 +817,10 @@ def render(job):
     for f in roads:
         r = ROADS[ROAD_ORDER[f[1][1]]]
         w = width(r[3], r[4], z) * SS
+        if r[0] == "path":
+            for piece in dashes(px(f[4]), PATH_DASH[0] * SS, PATH_DASH[1] * SS):
+                draw.line(piece, fill=r[1], width=max(1, round(w)))
+            continue
         draw.line(px(f[4]), fill=r[1], width=max(1, round(w)), joint="curve")
     for f in feats:
         if f[0] == 4:
@@ -1073,7 +1106,7 @@ def main():
                     help="more zooms over a smaller area (a city deeper), drawn in the same run "
                          "after the rest; again for more areas")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
-    ap.add_argument("--quality", type=int, default=80)
+    ap.add_argument("--quality", type=int, default=92)
     ap.add_argument("--font", default=DEFAULT_FONT, help="the labels' TrueType font")
     ap.add_argument("--labels", choices=("draw", "data", "both", "none"), default="draw",
                     help="street and place names drawn into the tiles, written as data "

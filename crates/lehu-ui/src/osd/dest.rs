@@ -36,6 +36,8 @@ const TOP: usize = 2;
 /// The nearest of a kind: a screen and a bit, the nearest within reach
 /// of a turn or two of the knob.
 const NEARBY: usize = 8;
+/// The keyboard's letter rows, as Osk lays them out (Bridge.dest-off1-3).
+const LETTER_ROWS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
 
 impl<H: Host> State<H> {
     /// The keyboard's keys are Go to's: its screen is up and no editor is.
@@ -161,6 +163,10 @@ impl<H: Host> State<H> {
         if key == " " && (self.dest_query.is_empty() || self.dest_query.ends_with(' ')) {
             return;
         }
+        // Nor a letter that would find nothing (drawn faint).
+        if key.chars().any(|c| self.dest_letter_off(c)) {
+            return;
+        }
         self.dest_query.push_str(key);
         self.dest_search(bridge);
     }
@@ -179,13 +185,52 @@ impl<H: Host> State<H> {
         self.pump_dest(bridge);
     }
 
-    /// What is typed, the space after a word too (where the caret goes).
+    /// What is typed, the space after a word too (where the caret goes);
+    /// the letters that would find nothing after it faint.
     fn show_query(&mut self, bridge: &Bridge<'_>) {
         let mut shown = clean(&mut self.scratch, &self.dest_query).to_string();
         if self.dest_query.ends_with(' ') {
             shown.push(' ');
         }
         bridge.set_dest_query(SharedString::from(shown));
+        let off = self
+            .host
+            .map_next_letters()
+            .map_or(0, |lit| !lit & ((1 << 26) - 1));
+        if off != self.dest_off || bridge.get_dest_off1().row_count() == 0 {
+            self.dest_off = off;
+            let row = |letters: &str| -> slint::ModelRc<bool> {
+                let flags: Vec<bool> = letters
+                    .bytes()
+                    .map(|c| off & (1 << (c - b'a')) != 0)
+                    .collect();
+                slint::ModelRc::new(slint::VecModel::from(flags))
+            };
+            bridge.set_dest_off1(row(LETTER_ROWS[0]));
+            bridge.set_dest_off2(row(LETTER_ROWS[1]));
+            bridge.set_dest_off3(row(LETTER_ROWS[2]));
+        }
+    }
+
+    /// A letter Go to's keyboard shows faint: it would find nothing.
+    pub(super) fn dest_letter_off(&self, c: char) -> bool {
+        c.is_ascii_alphabetic() && self.dest_off & (1 << (c.to_ascii_lowercase() as u8 - b'a')) != 0
+    }
+
+    /// The letter under the keyboard's ring, if it is on one.
+    pub(super) fn osk_ringed_letter(osk: &Osk<'_>) -> Option<char> {
+        if osk.get_symbols() {
+            return None;
+        }
+        let (row, col) = (osk.get_row(), osk.get_col());
+        // Row 3 begins with Shift.
+        let (letters, at) = match row {
+            1 | 2 => (LETTER_ROWS[row as usize - 1], col),
+            3 => (LETTER_ROWS[2], col - 1),
+            _ => return None,
+        };
+        let at = usize::try_from(at).ok()?;
+        letters.as_bytes().get(at).map(|&c| char::from(c))
     }
 
     /// The keyboard's OK: the list, when there is one to show.

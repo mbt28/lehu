@@ -20,6 +20,8 @@ pub(super) enum Ask {
     CameraKey,
     /// Devices > a phone > Forget: the one `device_id` names.
     ForgetDevice,
+    /// Bluetooth > a device > Forget: the one `bt_forget_id` names.
+    ForgetBt,
     /// Update > Install: the head unit restarts.
     Install,
     /// Update > Cancel update: what arrived is removed.
@@ -48,10 +50,14 @@ pub(super) fn prompt_kind_id(kind: PromptKind) -> i32 {
 }
 
 const HINT_CAMERA_KEY: &str = "Press the key on the Bluetooth keyboard that should switch to \
-                               the camera and back. Esc cancels.";
+                               the camera and back. Keys that move around the screens (the \
+                               arrows, Enter, Esc) cannot be used. Esc cancels.";
 const HINT_REBOOT: &str = "LEHU closes, then the head unit starts again.";
 const HINT_SHUTDOWN: &str = "LEHU closes and the head unit stops. It starts again when its \
                              power is switched off and on.";
+const HINT_FORGET_BT: &str = "The head unit unpairs it. To use it again, pair it again; a \
+                              remote or keyboard that is the only way to work the head unit \
+                              stops working until then.";
 const HINT_FORGET: &str = "The head unit unpairs the phone on every link and drops what it \
                            knows about it. To use it again, pair it again from the phone.";
 
@@ -72,6 +78,7 @@ impl<H: Host> State<H> {
             Ask::Reboot if yes => self.host.request_power(Power::Reboot),
             Ask::Shutdown if yes => self.host.request_power(Power::Shutdown),
             Ask::ForgetDevice if yes => self.host.device_forget(&self.device_id),
+            Ask::ForgetBt if yes => self.host.bt_forget(&self.bt_forget_id),
             Ask::Install if yes => self.host.update_install(),
             Ask::CancelUpdate if yes => self.host.update_cancel(),
             Ask::UpdateOutcome => {
@@ -131,6 +138,7 @@ impl<H: Host> State<H> {
                     "Shut down",
                 ),
                 Ask::ForgetDevice => (2, self.device_ask.as_str(), "", HINT_FORGET, "Forget"),
+                Ask::ForgetBt => (2, self.device_ask.as_str(), "", HINT_FORGET_BT, "Forget"),
                 Ask::None => (0, "", "", "", ""),
             }
         } else {
@@ -148,6 +156,7 @@ impl<H: Host> State<H> {
                     Ask::Reboot
                         | Ask::Shutdown
                         | Ask::ForgetDevice
+                        | Ask::ForgetBt
                         | Ask::Install
                         | Ask::CancelUpdate
                 );

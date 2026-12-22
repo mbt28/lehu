@@ -107,6 +107,13 @@ impl Router {
             .map_or_else(Vec::new, |p| p.search(query, near, limit))
     }
 
+    /// The letters that can come next in `query` and still find something
+    /// (see [`Places::next_letters`]): bit n is a + n; None to leave every
+    /// key as it is.
+    pub fn next_letters(&self, query: &str) -> Option<u32> {
+        self.places.as_ref()?.next_letters(query)
+    }
+
     /// How many points of interest of a category there are to find (fuel,
     /// parking, charging): none without them in places.bin.
     pub fn count(&self, kind: FoundKind) -> usize {

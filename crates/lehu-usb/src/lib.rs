@@ -39,7 +39,8 @@ impl fmt::Display for Id {
 pub enum Role {
     /// A hub, the root hub included: never a phone.
     Hub,
-    /// Apple's vendor id: an iPhone or iPad, for wired CarPlay.
+    /// Apple's vendor id and a phone's product id: an iPhone or iPad,
+    /// for wired CarPlay.
     Apple,
     /// Google's accessory ids: a phone already in Android Open Accessory
     /// mode, for Android Auto.
@@ -50,6 +51,10 @@ pub enum Role {
 }
 
 const VENDOR_APPLE: u16 = 0x05ac;
+/// Apple's iPhones, iPads and iPods are products 0x12xx. Its keyboards
+/// and mice are not, nor the cheap wireless receivers that borrow its
+/// vendor id (05ac:0257 is one).
+const PRODUCTS_APPLE_MOBILE: std::ops::RangeInclusive<u16> = 0x1200..=0x12ff;
 const VENDOR_GOOGLE: u16 = 0x18d1;
 const PRODUCT_ACCESSORY: u16 = 0x2d00;
 const PRODUCT_ACCESSORY_ADB: u16 = 0x2d01;
@@ -98,7 +103,8 @@ impl Device {
     pub fn role(&self) -> Role {
         if self.class == CLASS_HUB {
             Role::Hub
-        } else if self.id.vendor == VENDOR_APPLE {
+        } else if self.id.vendor == VENDOR_APPLE && PRODUCTS_APPLE_MOBILE.contains(&self.id.product)
+        {
             Role::Apple
         } else if self.id.vendor == VENDOR_GOOGLE
             && (self.id.product == PRODUCT_ACCESSORY || self.id.product == PRODUCT_ACCESSORY_ADB)
@@ -514,6 +520,9 @@ mod tests {
         };
         assert_eq!(dev(0x1d6b, 0x0002, 9).role(), Role::Hub);
         assert_eq!(dev(0x05ac, 0x12ab, 0).role(), Role::Apple);
+        assert_eq!(dev(0x05ac, 0x12a8, 0).role(), Role::Apple);
+        // A keyboard of Apple's, or a receiver with its vendor id.
+        assert_eq!(dev(0x05ac, 0x0257, 0).role(), Role::Other);
         assert_eq!(dev(0x18d1, 0x2d00, 0).role(), Role::Accessory);
         assert_eq!(dev(0x18d1, 0x2d01, 0).role(), Role::Accessory);
         assert_eq!(dev(0x18d1, 0x4ee1, 0).role(), Role::Other);

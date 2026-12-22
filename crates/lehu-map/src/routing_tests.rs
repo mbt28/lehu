@@ -803,6 +803,77 @@ fn search_ranks_whole_names_then_words_then_the_nearest() {
 }
 
 #[test]
+fn only_the_letters_that_still_find_something_can_be_typed_next() {
+    let index = crate::search::build::write(
+        &[
+            ("Rue de la Gare", 1, 0, 12, 0, 0),
+            ("Avenue de la Gare", 0, 0, 10, 0, 0),
+            ("Garnich", 2, 1, 3, 0, 0),
+            ("Boulevard Royal", 0, 0, 9, 0, 0),
+            ("Nagykörút", 0, 0, 9, 0, 0),
+        ],
+        &["Luxembourg", "Ettelbruck", "Garnich"],
+    );
+    let p = Places::from_bytes(&index).unwrap();
+    let letters = |q: &str| -> String {
+        let m = p.next_letters(q).expect("an indexed file");
+        (b'a'..=b'z')
+            .filter(|c| m & (1 << (c - b'a')) != 0)
+            .map(char::from)
+            .collect()
+    };
+    // Nothing typed: the first letters of the words of the names, not of
+    // the towns (a town alone finds nothing); no short form ("krt", "rkp",
+    // "sgt", "ltp"), as no name has its long form.
+    assert_eq!(letters(""), "abdglnr");
+    assert_eq!(letters("k"), "");
+    // With a körút, "kr" may become "krt".
+    let korut = crate::search::build::write(
+        &[
+            ("Teréz körút", 0, 0, 9, 0, 0),
+            ("Kossuth tér", 0, 0, 9, 0, 0),
+        ],
+        &["Budapest"],
+    );
+    let k = Places::from_bytes(&korut).unwrap();
+    assert_eq!(
+        k.next_letters("k"),
+        Some(1 << (b'o' - b'a') | 1 << (b'r' - b'a'))
+    );
+    assert_eq!(k.next_letters("kr"), Some(1 << (b't' - b'a')));
+    assert_eq!(
+        k.next_letters("terez k"),
+        Some(1 << (b'o' - b'a') | 1 << (b'r' - b'a'))
+    );
+    assert_eq!(k.next_letters("tere"), Some(1 << (b'z' - b'a')));
+    assert_eq!(k.search("krt", None, 1)[0].name, "Teréz körút");
+    assert_eq!(letters("ettel"), "");
+    // After a word, the town's words too.
+    assert_eq!(letters("gare e"), "t");
+    // "ga": gare, garnich; "gar": e, n.
+    assert_eq!(letters("ga"), "r");
+    assert_eq!(letters("Gar"), "en");
+    // Accents and case fold as the search folds them.
+    assert_eq!(letters("nagyko"), "r");
+    // A word done: the next one must begin a word of a name it matched,
+    // or of its town's.
+    // Rue de la Gare in Ettelbruck: de, la, gare, rue, ettelbruck.
+    assert_eq!(letters("rue "), "deglr");
+    assert_eq!(letters("gare l"), "au");
+    // A word that finds nothing: nothing can follow.
+    assert_eq!(letters("gx"), "");
+    // A number typed: every key.
+    assert_eq!(p.next_letters("gare 5"), None);
+    // Every letter lit leads to a result.
+    for q in ["", "g", "ga", "rue ", "gare l", "bo", "gare ", "gare e"] {
+        for c in letters(q).chars() {
+            let typed = format!("{q}{c}");
+            assert!(!p.search(&typed, None, 1).is_empty(), "{typed:?}");
+        }
+    }
+}
+
+#[test]
 fn the_nearest_fuel_parking_and_charging_are_found() {
     let here = at(0.0, 0.0);
     let p = |east: f64| at(east, 0.0);
@@ -1751,3 +1822,48 @@ fn a_crawl_does_not_find_the_road_ahead_anew() {
     let c = look.look(&r, &slow(990.0, 0.0, SOUTH), 2000).unwrap();
     assert_eq!(c.limit, Some(50), "Main's, not Side's: {c:?}");
 }
+
+/// How long the keyboard's next letters take on a real index, as each key
+/// is typed: `LEHU_PLACES=<places.bin> LEHU_QUERIES="rue de la gare,av
+/// de la liberte" cargo test -p lehu-map next_letters_time -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn next_letters_time() {
+    let path = std::env::var("LEHU_PLACES").expect("LEHU_PLACES");
+    let p = Places::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let queries = std::env::var("LEHU_QUERIES").unwrap_or("rue de la gare".into());
+    let mut worst = (0.0f64, String::new());
+    for q in queries.split(',') {
+        for end in 0..=q.len() {
+            let typed = &q[..end];
+            let began = std::time::Instant::now();
+            let m = p.next_letters(typed);
+            let ms = began.elapsed().as_secs_f64() * 1000.0;
+            let lit: String = m.map_or("(all)".into(), |m| {
+                (b'a'..=b'z')
+                    .filter(|c| m & (1 << (c - b'a')) != 0)
+                    .map(char::from)
+                    .collect()
+            });
+            println!("{typed:?}: {lit} in {ms:.2} ms");
+            // Every letter it offers finds something.
+            if let Some(m) = m {
+                for c in (b'a'..=b'z').filter(|c| m & (1 << (c - b'a')) != 0) {
+                    let more = format!("{typed}{}", char::from(c));
+                    let short = SHORT_FORMS
+                        .iter()
+                        .any(|s| s.starts_with(more.rsplit(' ').next().unwrap()));
+                    assert!(short || !p.search(&more, None, 1).is_empty(), "{more:?}");
+                }
+            }
+            if ms > worst.0 {
+                worst = (ms, typed.to_string());
+            }
+        }
+    }
+    println!("worst {:.2} ms at {:?}", worst.0, worst.1);
+}
+
+/// The short forms a word may be typed as (search.rs's SHORT).
+const SHORT_FORMS: [&str; 4] = ["krt", "rkp", "sgt", "ltp"];

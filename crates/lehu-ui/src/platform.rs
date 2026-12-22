@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, PlatformError, WindowAdapter};
+use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize};
 
 use crate::AppWindow;
@@ -33,10 +33,11 @@ impl Platform for OsdPlatform {
 }
 
 /// The screens, shown, and the window they render into, `width` x `height`
-/// pixels.
+/// pixels, the screens drawn `scale` times their size.
 pub(crate) fn create(
     width: u32,
     height: u32,
+    scale: f32,
 ) -> Result<(AppWindow, Rc<MinimalSoftwareWindow>), PlatformError> {
     // Already set means an earlier Osd on this thread did it: fine.
     if slint::platform::set_platform(Box::new(OsdPlatform)).is_err() {
@@ -46,6 +47,9 @@ pub(crate) fn create(
     let window = CREATED
         .with(|slot| slot.borrow_mut().take())
         .ok_or_else(|| PlatformError::Other("the platform made no window".into()))?;
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
     window.set_size(PhysicalSize::new(width, height));
     ui.show()?;
     Ok((ui, window))

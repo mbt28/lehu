@@ -19,7 +19,7 @@ mod voice;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lehu_core::cpu::Features;
+use lehu_core::cpu::{self, Features};
 use lehu_core::settings::{self, Paths};
 
 const USAGE: &str = "\
@@ -78,7 +78,14 @@ fn main() -> ExitCode {
 
     match command.as_deref() {
         Some("--cpu") => {
-            println!("{}", Features::detect());
+            let features = Features::detect();
+            let kernel = lehu_core::kcrypto::probe();
+            println!("{features}");
+            println!(
+                "paths: {}",
+                cpu::Paths::choose(features, cpu::Build::this(), kernel.engine_cbc())
+            );
+            println!("kernel crypto: {kernel}");
             ExitCode::SUCCESS
         }
         Some("--decoders") => decoders(&paths),
@@ -116,11 +123,15 @@ fn main() -> ExitCode {
         },
         Some(other) => usage(&format!("unknown option {other}")),
         None => {
+            // What the CPU has and which paths this build takes for it,
+            // chosen here once and handed down.
             let features = Features::detect();
+            let kernel = lehu_core::kcrypto::probe();
+            let chosen = cpu::Paths::choose(features, cpu::Build::this(), kernel.engine_cbc());
             match settings::load(&paths) {
                 Ok(loaded) => {
                     let system = loaded.settings.system.clone();
-                    match run::run(loaded, features) {
+                    match run::run(loaded, features, chosen, &kernel) {
                         run::Exit::Done(code) => code,
                         run::Exit::Power(action) => power_down(action, &system),
                     }
@@ -173,9 +184,14 @@ fn decoders(paths: &Paths) -> ExitCode {
     let (w, h) = offer.size();
     let codecs: Vec<&str> = offer.codecs().map(lehu_video::Codec::name).collect();
     println!(
-        "android auto: {} at {w}x{h} (android-auto.resolution = {})",
+        "android auto: {} at {w}x{h} (android-auto.resolution = {}{})",
         codecs.join(" then "),
-        s.android_auto.resolution
+        s.android_auto.resolution,
+        if s.android_auto.resolution == 0 {
+            ", auto: by the panel when LEHU runs"
+        } else {
+            ""
+        }
     );
     ExitCode::SUCCESS
 }

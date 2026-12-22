@@ -17,6 +17,7 @@ hand as well.
                     the extract's date, the preset, and the size and sha256
                     of every other file; written last
     tiles.pmtiles   the tiles (scripts/map-tiles.py --pack)
+    tiles-night.pmtiles  the same tiles in the night's colours (--no-night: none)
     labels.pack     the street and place names LEHU draws (the same)
     roads.bin, places.bin, and what else scripts/map-graph.py writes:
                     the roads to route over, the names to search
@@ -121,12 +122,18 @@ TOWN_KM = ((100_000, 6.0), (0, 4.0))
 # (99,409 tiles; zoom 8-14 alone 263 MB) in about 75 minutes, most of it
 # reading the extract and placing the names, which more workers do not
 # shorten; drawing the tiles they do.
+# The night tiles, in the region folder beside the day's tiles.pmtiles.
+NIGHT_TILES = "tiles-night.pmtiles"
+
 ESTIMATE = {
     # preset: (region bytes an extract byte, seconds an MB read and placed,
     #          seconds an MB drawn on one worker)
-    "luxembourg": (0.71, 2.0, 4.6),
-    "hungary": (1.8, 7.5, 5.5),
-    "auto": (1.8, 7.5, 5.5),
+    # Luxembourg measured, at quality 92 and with the night tiles; the
+    # others their ratio at quality 80 without them times Luxembourg's
+    # growth since (2.5), and half as long again: not measured.
+    "luxembourg": (1.81, 2.6, 5.2),
+    "hungary": (4.5, 11.0, 8.0),
+    "auto": (4.5, 11.0, 8.0),
 }
 
 PROGRESS = False
@@ -382,6 +389,23 @@ def build(a):
         if PROGRESS:
             args.append("--progress")
         run(args)
+        if not a.no_night:
+            # The night tiles: the same tiles in the night's colours, in
+            # a pack of their own beside the day's.
+            night = work + "-night"
+            args = [a.python, os.path.join(HERE, "map-tiles.py"), a.extract, night,
+                    "--night", "--zoom", preset["zoom"], "--labels", "none",
+                    "--jobs", str(a.workers), "--pack", "--name", name]
+            for _, (w, s, e, n) in boxes:
+                args += ["--area", f"{preset['deep']}:{w:.5f},{s:.5f},{e:.5f},{n:.5f}"]
+            if PROGRESS:
+                args.append("--progress")
+            run(args)
+            os.replace(os.path.join(night, "tiles.pmtiles"), os.path.join(out, NIGHT_TILES))
+            if not a.keep_work and not a.work:
+                shutil.rmtree(night, ignore_errors=True)
+        elif os.path.exists(os.path.join(out, NIGHT_TILES)):
+            os.remove(os.path.join(out, NIGHT_TILES))
     emit("@stage manifest")
     manifest(out, work, a.preset, a.extract, name, a.voice_dir)
     if a.only is None and not a.keep_work and not a.work:
@@ -407,6 +431,9 @@ def main():
                     help="the region's name; the preset's, or the extract's for auto")
     ap.add_argument("--work", default=None, help="the loose tiles' directory (OUTDIR/.work)")
     ap.add_argument("--keep-work", action="store_true", help="keep the loose tiles")
+    ap.add_argument("--no-night", action="store_true",
+                    help="no night tiles: half the tiles' size and time; LEHU then makes "
+                         "the night map from the day tiles, which shows in its edges")
     ap.add_argument("--only", choices=("graph", "tiles", "manifest"), default=None)
     ap.add_argument("--python", default=sys.executable,
                     help="the Python with osmium and Pillow to run the other scripts")

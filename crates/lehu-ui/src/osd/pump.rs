@@ -75,6 +75,48 @@ impl<H: Host> State<H> {
             bridge.set_fps_label(SharedString::from(label));
             bridge.set_fps_choice(i32::from(fps >= 60));
         }
+        let tiers = self.host.android_tiers().clamp(1, 3);
+        let resolution = (
+            self.resolution_index(),
+            tiers as i32,
+            self.host.android_auto_tier().clamp(1, tiers),
+        );
+        if Some(resolution) != self.p_resolution {
+            self.p_resolution = Some(resolution);
+            bridge.set_resolution_choice(resolution.0);
+            bridge.set_resolution_tiers(resolution.1);
+            // Auto says which size it is on this panel.
+            let detail = match (resolution.0, resolution.2) {
+                (0, 3) => "Auto: 1080p",
+                (0, 2) => "Auto: 720p",
+                (0, _) => "Auto: 480p",
+                _ => "",
+            };
+            bridge.set_resolution_detail(SharedString::from(detail));
+        }
+        let dpi = self.host.settings().android_auto.dpi;
+        let dpi = (
+            dpi,
+            if dpi == 0 {
+                self.host.android_auto_dpi()
+            } else {
+                dpi
+            },
+        );
+        if Some(dpi) != self.p_dpi {
+            self.p_dpi = Some(dpi);
+            bridge.set_dpi_choice(super::pick::dpi_index(dpi.0));
+            // Auto says what it comes to here; a density between the
+            // options is said too.
+            let detail = if dpi.0 == 0 {
+                compose(&mut self.scratch, format_args!("Auto: {} dpi", dpi.1))
+            } else if super::pick::DPIS.contains(&dpi.0) {
+                ""
+            } else {
+                compose(&mut self.scratch, format_args!("{} dpi", dpi.0))
+            };
+            bridge.set_dpi_detail(SharedString::from(detail));
+        }
         let map = &self.host.settings().map;
         let cursor = (
             self.host.map_cursor_available(),
@@ -87,10 +129,35 @@ impl<H: Host> State<H> {
             bridge.set_map_cursor(cursor.1);
             bridge.set_cursor_size_choice(cursor.2);
         }
+        // Screen size: the option chosen, and what it comes to on this
+        // panel -- in force now, or once LEHU starts again.
+        let size = self.host.settings().display.ui_size;
+        let sized = (
+            super::pick::ui_size_index(size),
+            crate::scale(self.panel.0, self.panel.1, size),
+        );
+        if Some(sized) != self.p_ui_size {
+            self.p_ui_size = Some(sized);
+            bridge.set_ui_size_choice(sized.0);
+            let percent = (sized.1 * 100.0).round();
+            let detail = if sized.1 == self.scale {
+                compose(&mut self.scratch, format_args!("{percent}%"))
+            } else {
+                compose(
+                    &mut self.scratch,
+                    format_args!("{percent}% when LEHU starts again"),
+                )
+            };
+            bridge.set_ui_size_detail(SharedString::from(detail));
+        }
         let turning = super::pick::turning_index(self.host.settings().map.turning);
         if Some(turning) != self.p_turning {
             self.p_turning = Some(turning);
             bridge.set_turning_choice(turning);
+        }
+        let offered = self.host.map_offered();
+        if bridge.get_map_offered() != offered {
+            bridge.set_map_offered(offered);
         }
         let m = &self.host.settings().mouse;
         let mouse = (self.host.mouse_available(), m.enabled, m.autohide);
@@ -174,7 +241,7 @@ impl<H: Host> State<H> {
                 self.dialog_dirty = true;
             }
         }
-        let camera_key = self.host.settings().camera.key;
+        let camera_key = self.host.settings().camera.switch_key();
         if Some(camera_key) != self.p_camera_key {
             self.p_camera_key = Some(camera_key);
             key_name(&mut self.scratch, camera_key);
@@ -303,6 +370,18 @@ impl<H: Host> State<H> {
             {
                 slot.clear();
                 slot.push_str(ring.as_str());
+            }
+            // A wide panel lists Settings' sections beside the one shown,
+            // and a tap there goes from one straight to another: Back
+            // then finds the ring on the one left, not the one first
+            // opened.
+            if self.wide
+                && Self::section_row(self.p_screen).is_some()
+                && let Some(row) = Self::section_row(screen)
+                && let Some(slot) = self.ring_memory.get_mut(SETTINGS as usize)
+            {
+                slot.clear();
+                slot.push_str(row);
             }
             let returning = screen == self.p_screen || self.goes_back(self.p_screen, screen);
             self.ring_target = if modal || !returning {

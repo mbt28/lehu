@@ -22,7 +22,7 @@ mod real {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr::NonNull;
 
-    use lehu_drm::{Frame, MAX_PLANES, Plane};
+    use lehu_drm::{Crop, Frame, MAX_PLANES, Plane};
 
     use super::Slots;
 
@@ -37,6 +37,10 @@ mod real {
         pitches: [u32; 4],
         offsets: [u32; 4],
         modifier: u64,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
     }
 
     impl Picture {
@@ -59,6 +63,12 @@ mod real {
                 planes,
                 plane_count: count,
                 modifier: self.modifier,
+                crop: Crop {
+                    x: u32::try_from(self.src_x).unwrap_or(0),
+                    y: u32::try_from(self.src_y).unwrap_or(0),
+                    width: u32::try_from(self.src_w).unwrap_or(0),
+                    height: u32::try_from(self.src_h).unwrap_or(0),
+                },
             }
         }
     }
@@ -76,10 +86,12 @@ mod real {
             hevc: c_int,
             low_delay: c_int,
             fast: c_int,
+            unturned: c_int,
             err: *mut c_char,
             err_len: usize,
         ) -> *mut Dec;
         fn lehu_dec_name(d: *const Dec) -> *const c_char;
+        fn lehu_dec_refs(d: *const Dec) -> c_int;
         fn lehu_dec_push(
             d: *mut Dec,
             data: *const u8,
@@ -153,7 +165,14 @@ mod real {
     }
 
     impl Raw {
-        pub fn open(hevc: bool, low_delay: bool, fast: bool) -> Result<Self, String> {
+        /// `unturned` asks a decoder that turns its pictures for a panel
+        /// on its side to leave them as the stream has them.
+        pub fn open(
+            hevc: bool,
+            low_delay: bool,
+            fast: bool,
+            unturned: bool,
+        ) -> Result<Self, String> {
             let mut err = [0 as c_char; 128];
             // SAFETY: err is a writable buffer of the length given.
             let d = unsafe {
@@ -161,6 +180,7 @@ mod real {
                     c_int::from(hevc),
                     c_int::from(low_delay),
                     c_int::from(fast),
+                    c_int::from(unturned),
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -177,6 +197,12 @@ mod real {
             unsafe { CStr::from_ptr(lehu_dec_name(self.0.as_ptr())) }
                 .to_string_lossy()
                 .into_owned()
+        }
+
+        /// The reference pictures the stream keeps, once one is decoded.
+        pub fn refs(&self) -> i32 {
+            // SAFETY: the context is open.
+            unsafe { lehu_dec_refs(self.0.as_ptr()) }
         }
 
         /// Decode one access unit (`PADDING` readable bytes must follow
@@ -240,12 +266,21 @@ mod stub {
     pub struct Raw(());
 
     impl Raw {
-        pub fn open(_hevc: bool, _low_delay: bool, _fast: bool) -> Result<Self, String> {
+        pub fn open(
+            _hevc: bool,
+            _low_delay: bool,
+            _fast: bool,
+            _unturned: bool,
+        ) -> Result<Self, String> {
             Err("built without ffmpeg".to_string())
         }
 
         pub fn name(&self) -> String {
             String::new()
+        }
+
+        pub fn refs(&self) -> i32 {
+            0
         }
 
         pub fn push(

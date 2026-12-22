@@ -10,6 +10,11 @@
 # The picture asked of the phone. Left out, the panel's own mode is used.
 # width = 800
 # height = 480
+# The panel's physical size in millimetres, as the user sees it, for a
+# display that reports none: the phones' densities go by it (CarPlay's
+# picture, and Android Auto's dpi = 0).
+# width-mm = 154
+# height-mm = 86
 fps = 60
 # auto: a DRM plane when LEHU can be the display's master, else headless.
 video-path = "auto"
@@ -19,6 +24,16 @@ video-path = "auto"
 # first and H.265 after it when both decode. A forced codec the hardware
 # cannot decode is refused at start with a warning and auto used instead.
 codec = "auto"
+# The screens turned in the panel's frame, for a panel mounted on its side
+# whose display cannot turn the picture: 0, 90 or 270. A 600 x 1600 panel
+# is then 1600 x 600 to the screens, the touch and the phone. With the
+# screens W x H, their pixel (X, Y) is at (H - 1 - Y, X) of the panel's
+# buffer for 90, and at (Y, W - 1 - X) for 270, the opposite turn. Set by
+# the image, not on the screens. A touchscreen that reports in the
+# panel's frame is turned too; one that reports as the screens lie is not.
+# The map is drawn turned the same way, on the video plane, and the mouse
+# pointer on the cursor plane where the display has one.
+rotate = 0
 # day, night, or auto. Auto follows the sun where the head unit is (the
 # map's position: a drive, map.fake-position, else where the map was left)
 # once the clock is set: night from about ten minutes after sunset (the
@@ -64,9 +79,20 @@ ultra = true
 
 [android-auto]
 # 1 = 800x480, 2 = 1280x720, 3 = 1920x1080; the protocol carries only these.
-resolution = 1
+# 0 = auto: the smallest of them whose shown part covers the panel (480p on
+# 800x480, 720p on 1024x600 and 1280x720, 1080p on 1920x1080 and 1600x600),
+# the largest when none does. Whichever is chosen is lowered to what the
+# decoder takes. A larger picture needs more of the decoder's memory.
+resolution = 0
+# The largest of them here, for a board whose video memory (CMA) cannot
+# carry the larger sizes: auto and a size chosen on the screens stop at it,
+# and Settings > Video offers none above it. 1, 2 or 3.
+max-resolution = 3
 fps = 30
-dpi = 120
+# The density the phone lays its screens out for: a larger number, larger
+# buttons and text. 0 = auto: the picture's pixels over the panel's
+# physical size, as the display reports it (120 when it reports none).
+dpi = 0
 # 0 = any phone that answers AOAP; set both to pin one.
 vendor-id = 0
 product-id = 0
@@ -78,10 +104,28 @@ accessory-timeout-ms = 5000
 # takes tens of milliseconds, and a small window throttles the picture to a
 # crawl. 16 keeps the phone sending; the cable would do with 4.
 max-unacked = 16
-# Offer only ChaCha20-Poly1305 for the TLS session: far cheaper than AES-GCM
-# on a CPU without AES instructions, which this one is. Off only for a phone
-# that insists on AES-GCM.
-force-chacha20 = true
+# The cipher offered for the TLS session; the phone takes its pick of what
+# is offered, and the log says which ("aa: tls up").
+#   "auto"      by the hardware. AES-GCM first, ChaCha20 still offered,
+#               where the CPU has AES and carry-less multiply instructions
+#               (a Raspberry Pi 5). Where it has not, but the kernel gives
+#               a program's socket a crypto engine's AES and OpenSSL has
+#               its afalg engine: the AES-CBC suites first, their AES by
+#               that engine, then ChaCha20 (no board tried does: a D1s's
+#               kernel keeps its sun8i-ce from programs).
+#               ChaCha20-Poly1305 alone otherwise (F1C200s, D1s),
+#               since AES-GCM in software costs four times as much. A
+#               build with the cargo feature no-hw-crypto offers ChaCha20
+#               alone everywhere.
+#   "chacha20"  ChaCha20-Poly1305 alone, whatever the hardware has.
+#   "aes"       AES-GCM first and everything else after it, whatever the CPU
+#               has: only for a phone that refuses ChaCha20.
+#   "engine"    the AES-CBC suites first, their AES through the kernel's
+#               sockets whatever driver is behind them, then ChaCha20: to
+#               try that path where the kernel has only its software.
+# The older key force-chacha20 is still read where a file has it, and heeded
+# while cipher is "auto": true is "chacha20", false is "aes".
+cipher = "auto"
 
 [wifi]
 interface = "wlan0"
@@ -94,10 +138,21 @@ ap-restart-command = "/etc/init.d/S44ap stop; /etc/init.d/S44ap start"
 ssid = "LEHU"
 passphrase = "lehu1234"
 channel = 6
+# The regulatory domain, two letters (for example "LU"). Empty: LEHU writes
+# none, and a country_code already in the file stays. Set, every
+# hostapd.conf LEHU writes carries country_code and ieee80211d=1; a country
+# picked under Settings > Wireless is mirrored here. 5 GHz needs one.
+country = ""
 ap-ip = "192.168.53.1"
 
 [bluetooth]
 name = "LEHU"
+# "bluez": BlueZ over D-Bus. "btlink": a Bluetooth chip with its own stack,
+# reached through the system's btlink daemon and its Unix sockets in
+# btlink-dir (ctl.sock, aa.sock, iap2.sock); phones only, no keyboards, and
+# pairing is the chip's own business.
+backend = "bluez"
+btlink-dir = "/run/btlink"
 
 [audio]
 # The ALSA PCM opened directly, no plugin layer. Chosen under Settings >
@@ -153,6 +208,18 @@ write-retry-delay-ms = 2
 low-delay = true
 fast = true
 rendering-buffer = 5
+# The last pictures shown stay with the display, each a buffer of the
+# decoder's pool: 3 is safe on Allwinner's display engine, which says a
+# flip is done a frame early. 2 saves a buffer where the pool is short
+# (1.5 MB at 1600 x 600), at the risk of a torn frame now and then. 1 holds
+# the picture on the panel and, until the display says its flip is done,
+# the one it replaced: a buffer less again, and only for a display whose
+# flip events come when the flip happens (the F133's, from LEHU OS's
+# kernel patch 0024 on), or every other picture tears. With 1, a panel on
+# its side and a rotation unit in the SoC, the unit turns the pictures and
+# not the decoder: two turned pictures for the screen, and the decoder's
+# pool is the stream's references and one.
+held-pictures = 3
 
 [camera]
 # Empty: the first V4L2 capture device found.
@@ -264,6 +331,18 @@ cursor-size = "medium"
 #                  the names: several times as quick, and pixelated.
 # A whole frame follows as soon as the turning stops.
 turning = "sharp"
+# For a head unit short of memory; set in the image's file. As it is, the
+# map holds three north-up canvases and three heading-up frames in video
+# memory and up to 144 decoded tiles: 10.7 MiB and 13.5 MiB for the 1160 x
+# 600 the map has on a 1600 x 600 panel. true: only the pictures of the way
+# it is shown are held, the others made when it changes between north up
+# and heading up and the old ones freed once a new picture is on the panel;
+# and only as many tiles are kept as one picture of that size wants (52
+# north up, 84 heading up there), with 8 decoded ahead along the route for
+# 32: under 12 MiB in all. The pictures are the same; a tile is read and
+# decoded again sooner. Without the memory for the frames the map stays
+# north up, as ever.
+small-memory = false
 
 [update]
 # Settings > Update installs LEHU OS updates (on LEHU OS only: its installer,

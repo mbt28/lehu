@@ -38,6 +38,7 @@ mod real {
     const OPUS_SIGNAL_VOICE: c_int = 3001;
 
     unsafe extern "C" {
+        fn opus_get_version_string() -> *const std::ffi::c_char;
         fn opus_decoder_create(fs: i32, channels: c_int, error: *mut c_int) -> *mut OpusDecoderRaw;
         fn opus_decode(
             st: *mut OpusDecoderRaw,
@@ -275,6 +276,14 @@ mod real {
             unsafe { opus_encoder_destroy(self.raw.as_ptr()) }
         }
     }
+
+    /// The library's own words for itself: "libopus 1.4-fixed".
+    pub fn version() -> String {
+        // SAFETY: a static string of the library.
+        unsafe { std::ffi::CStr::from_ptr(opus_get_version_string()) }
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 #[cfg(lehu_audio_no_opus)]
@@ -310,12 +319,23 @@ mod stub {
             Err(Error::Unavailable("libopus"))
         }
     }
+
+    pub fn version() -> String {
+        String::new()
+    }
 }
 
 #[cfg(not(lehu_audio_no_opus))]
-pub use real::{OpusDecoder, OpusEncoder};
+pub use real::{OpusDecoder, OpusEncoder, version};
 #[cfg(lehu_audio_no_opus)]
-pub use stub::{OpusDecoder, OpusEncoder};
+pub use stub::{OpusDecoder, OpusEncoder, version};
+
+/// Whether the libopus in use computes in fixed point, which is the
+/// image's choice when it builds the library (`--enable-fixed-point`) and
+/// nothing this program can change: the library says so in its version.
+pub fn is_fixed(version: &str) -> bool {
+    version.contains("-fixed")
+}
 
 /// Whether this build has libopus.
 pub fn available() -> bool {
@@ -327,6 +347,15 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::segment::{Format, Segment};
+
+    #[test]
+    fn the_library_says_which_arithmetic_it_was_built_for() {
+        assert!(is_fixed("libopus 1.4-fixed"));
+        assert!(is_fixed("libopus 1.5.2-fixed-rc1"));
+        assert!(!is_fixed("libopus 1.5.2"));
+        assert!(!is_fixed(""));
+        assert_eq!(version().starts_with("libopus"), available());
+    }
 
     fn skip() -> bool {
         if !available() {

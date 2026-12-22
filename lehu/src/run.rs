@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use lehu_camera::Camera;
-use lehu_core::cpu::Features;
+use lehu_core::cpu::{Features, Paths};
 use lehu_core::poll::{Interest, Poller, Timer, Wake};
 use lehu_core::settings::{Loaded, VideoPath};
 use lehu_drm::Display;
@@ -66,19 +66,27 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
-/// The overlay plane as the screens' surface: changed rows go straight
+/// The overlay plane as the screens' surface: what changed goes straight
 /// into the plane's buffer, and after the tick the plane is shown over the
 /// whole panel (a no-op when it already is).
 struct Plane {
     display: Arc<Display>,
-    width: u32,
+    /// The screens' height, in their own frame.
     height: u32,
     written: bool,
 }
 
 impl Surface for Plane {
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        if y1 <= y0 {
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    ) {
+        if width == 0 || height == 0 {
             return;
         }
         // SAFETY: Rgb565Pixel is repr(transparent) over u16, so the pixels
@@ -87,11 +95,11 @@ impl Surface for Plane {
             unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 2) };
         if self
             .display
-            .ui_write_rect(0, y0, self.width, y1 - y0, bytes, self.width as usize * 2)
+            .ui_write_rect(x, y, width, height, bytes, stride * 2)
         {
             self.written = true;
         } else {
-            log::warn!("ui: rows {y0}..{y1} refused by the plane");
+            log::warn!("ui: {width}x{height} at {x},{y} refused by the plane");
         }
     }
 }
@@ -151,9 +159,34 @@ pub enum Exit {
     Power(Power),
 }
 
+/// Which arithmetic the image's audio libraries were built for, which is
+/// not this program's to choose: libopus is fixed point or float as it was
+/// configured, and a float one on a CPU without a float unit is slow.
+fn log_audio_libraries(float_unit: bool) {
+    let opus = lehu_audio::opus_version();
+    if opus.is_empty() {
+        return;
+    }
+    let fixed = lehu_audio::opus_is_fixed(&opus);
+    let build = if fixed { "fixed point" } else { "float" };
+    if fixed || float_unit {
+        log::info!("opus: {opus}, a {build} build");
+    } else {
+        log::warn!(
+            "opus: {opus}, a {build} build where floats are computed in software: \
+             the image should build it with --enable-fixed-point"
+        );
+    }
+}
+
 /// Run until SIGTERM or SIGINT, or until the screens ask to restart or
 /// power down.
-pub fn run(loaded: Loaded, features: Features) -> Exit {
+pub fn run(
+    loaded: Loaded,
+    features: Features,
+    paths: Paths,
+    kernel: &lehu_core::kcrypto::Report,
+) -> Exit {
     let Loaded {
         settings,
         mut user,
@@ -166,6 +199,9 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     );
+    log::info!("paths: {paths}");
+    log::info!("kernel crypto: {kernel}");
+    log_audio_libraries(features.fpu && !lehu_core::cpu::Build::this().soft_float);
     match user.create_if_missing() {
         Ok(true) => log::info!("settings: made {}", user.path().display()),
         Ok(false) => log::info!("settings: {}", user.path().display()),
@@ -177,7 +213,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
 
     let display = match settings.display.video_path {
         VideoPath::Headless => None,
-        _ => match Display::open_any() {
+        _ => match Display::open_any().map(|d| d.rotated(settings.display.rotate)) {
             Ok(d) => {
                 log::info!(
                     "display {}x{}, ui {:?} on the overlay: {}",
@@ -234,13 +270,28 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
     let mut input_config = InputConfig::from_settings(&settings);
     // The pointer moves over the panel, and only where it can be shown.
     input_config.panel = (width, height);
-    let has_pointer = display.as_ref().is_some_and(|d| d.has_cursor_plane());
+    // Screens turned on the panel: the touch follows them, as far as the
+    // display turned them.
+    let rotate = display
+        .as_ref()
+        .map_or(lehu_core::rotate::Rotate::None, |d| d.rotation());
+    input_config.rotate = rotate;
+    if rotate != lehu_core::rotate::Rotate::None {
+        lehu_video::h264_only();
+    }
+    let has_pointer = display.as_ref().is_some_and(|d| d.has_pointer());
     input_config.mouse &= has_pointer;
-    let mut camera_key = settings.camera.key;
+    let mut camera_key = settings.camera.switch_key();
+    if camera_key != settings.camera.key {
+        log::warn!(
+            "camera: key {} moves around the screens: not used as the camera key",
+            settings.camera.key
+        );
+    }
     // The audio runs for the program's lifetime, shared by the screens and
     // the sessions. The protocols' state (pairings, identities) lives
     // beside the user's settings file.
-    let audio = Arc::new(Audio::start(&settings.audio));
+    let audio = Arc::new(Audio::start(&settings.audio, paths.float));
     let state_dir = user.path().parent().map_or_else(
         || std::path::PathBuf::from("/var/lib/lehu"),
         std::path::Path::to_path_buf,
@@ -276,7 +327,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         );
         lehu_update::Updater::new(cfg, move || wake.wake())
     });
-    let host = AppHost::new(
+    let mut host = AppHost::new(
         settings,
         user,
         image,
@@ -285,13 +336,13 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         bt.clone(),
         updater,
     );
+    host.mirror_access_point();
     let mut screens = match &display {
-        Some(d) if d.has_ui() => match Osd::new(host, width, height) {
+        Some(d) if d.has_ui() => match Osd::new(host, width, height, rotate) {
             Ok(osd) => Some((
                 osd,
                 Plane {
                     display: Arc::clone(d),
-                    width,
                     height,
                     written: false,
                 },
@@ -302,7 +353,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
             }
         },
         _ => {
-            log::warn!("no overlay plane: running without the screens");
+            log::warn!("no plane for the screens: running without them");
             None
         }
     };
@@ -329,6 +380,7 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
         Arc::clone(&audio),
         bt.clone(),
         state_dir,
+        paths,
     );
     let mut bt_session_active = false;
     let mut status_file = crate::status::StatusFile::new("/run/lehu/status.json");
@@ -360,8 +412,16 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
     // the loop looked this turn: it looks again at once, not at whatever
     // wakes it next.
     let mut again = false;
-    // The mouse pointer on the cursor plane.
+    // The mouse pointer on the cursor plane, or on a plane of its own
+    // beside the screens' window, with the screens drawing it over
+    // themselves.
     let mut pointer = crate::pointer::Pointer::default();
+    if let (Some((osd, _)), Some(d)) = (&mut screens, &display)
+        && d.pointer_in_screens()
+    {
+        let (size, hot, pixels) = Display::pointer_picture();
+        osd.pointer_picture(size, hot, &pixels);
+    }
 
     log::info!("running");
     let mut exit = Exit::Done(ExitCode::SUCCESS);
@@ -460,7 +520,8 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
 
         driver.drain();
         // A setting changed on the screens applies at once: the output and
-        // the microphone, the Bluetooth name, Android Auto's frame rate.
+        // the microphone, the Bluetooth name, Android Auto's frame rate
+        // and resolution.
         if let Some((osd, _)) = &screens
             && osd.host().settings_generation() != settings_seen
         {
@@ -469,6 +530,8 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
             let s = host.settings();
             audio.set_devices(&s.audio);
             driver.set_android_fps(s.android_auto.fps);
+            driver.set_android_resolution(s.android_auto.resolution);
+            driver.set_android_dpi(s.android_auto.dpi);
             if let Some(bt) = &bt {
                 bt.set_name(&s.bluetooth.name);
             }
@@ -586,6 +649,10 @@ pub fn run(loaded: Loaded, features: Features) -> Exit {
                 let mouse = &osd.host().settings().mouse;
                 let (enabled, autohide) = (mouse.enabled && has_pointer, mouse.autohide);
                 pointer.tick(d, enabled, autohide, lehu_core::clock::now_ms());
+                // Over the screens' own window they draw it themselves.
+                if d.pointer_in_screens() {
+                    osd.set_pointer(pointer.place());
+                }
             }
             osd.host_mut().set_pointer_shown(pointer.shown());
             osd.host_mut().map_tick();

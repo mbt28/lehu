@@ -154,11 +154,36 @@ impl<H: Host> State<H> {
             match nav {
                 OsdKey::Up => return osk.invoke_move(0, -1),
                 OsdKey::Down => return osk.invoke_move(0, 1),
-                OsdKey::Left => return osk.invoke_move(-1, 0),
-                OsdKey::Right => return osk.invoke_move(1, 0),
-                // A knob walks every key in reading order.
-                OsdKey::Next => return osk.invoke_step(1),
-                OsdKey::Prev => return osk.invoke_step(-1),
+                // A knob walks every key in reading order; on Go to's, past
+                // the letters that would find nothing (as Left and Right).
+                OsdKey::Next | OsdKey::Prev | OsdKey::Left | OsdKey::Right => {
+                    let d = if matches!(nav, OsdKey::Next | OsdKey::Right) {
+                        1
+                    } else {
+                        -1
+                    };
+                    let step = |osk: &Osk<'_>| match nav {
+                        OsdKey::Next | OsdKey::Prev => osk.invoke_step(d),
+                        _ => osk.invoke_move(d, 0),
+                    };
+                    step(&osk);
+                    // At most once round the keys.
+                    for _ in 0..40 {
+                        let faint = self.editing < 0
+                            && Self::osk_ringed_letter(&osk)
+                                .is_some_and(|c| self.dest_letter_off(c));
+                        let at = (osk.get_row(), osk.get_col());
+                        if !faint {
+                            break;
+                        }
+                        step(&osk);
+                        // Left and Right stop at the row's end.
+                        if (osk.get_row(), osk.get_col()) == at {
+                            break;
+                        }
+                    }
+                    return;
+                }
                 _ => {}
             }
             // Through the same callbacks as the on-screen keyboard, so the

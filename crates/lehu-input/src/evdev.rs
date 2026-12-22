@@ -86,6 +86,7 @@ pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const ABS_CNT: usize = 0x40;
 
+pub const BUS_USB: u16 = 0x03;
 pub const BUS_BLUETOOTH: u16 = 0x05;
 
 /// The kernel's `struct input_event`: the time is two native words, then

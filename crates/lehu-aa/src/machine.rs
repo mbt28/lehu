@@ -28,7 +28,7 @@ use lehu_usb::Id;
 use crate::consts::*;
 use crate::frame::{Assembler, Class, Desync, Header};
 use crate::proto::{self, Offer};
-use crate::tls::Tls;
+use crate::tls::{Suites, Tls};
 use crate::transport::UsbTuning;
 
 /// The body an outgoing message can carry: the TLS handshake's client
@@ -62,7 +62,11 @@ pub enum NativeAnswer {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub offer: Offer,
-    pub force_chacha20: bool,
+    /// What the phone is offered for the TLS session. From the settings
+    /// alone it is the software cipher unless they say otherwise; the
+    /// program sets it again with what the hardware has
+    /// (`Suites::choose`, `Suites::ready`).
+    pub suites: Suites,
     pub night: NightMode,
     pub native_answer: NativeAnswer,
     /// Serve a keyframe request by taking the video focus away and giving
@@ -82,13 +86,21 @@ impl Config {
             // H.264 alone until `Offer::fit` has the system's decoders.
             offer: Offer {
                 resolution: s.android_auto.resolution,
+                max_resolution: s.android_auto.max_resolution,
                 codecs: [Some(Codec::H264), None],
                 fps: s.android_auto.fps,
                 dpi: s.android_auto.dpi,
                 left_hand_drive: s.display.left_hand_drive,
                 max_unacked: s.android_auto.max_unacked,
+                // The driver knows the panel.
+                panel: None,
+                panel_mm: None,
             },
-            force_chacha20: s.android_auto.force_chacha20,
+            suites: match s.android_auto.cipher() {
+                // The kernel's part needs the program's say (`ready`).
+                lehu_core::settings::Cipher::Engine => Suites::Chacha20,
+                cipher => Suites::choose(cipher, lehu_core::cpu::Paths::PLAIN),
+            },
             night: s.display.night_mode,
             native_answer: NativeAnswer::Native,
             keyframe_by_focus: false,
@@ -166,6 +178,9 @@ impl Fatal {
 struct ChannelState {
     open: bool,
     session: i32,
+    /// Media acknowledgements the outbox had no room for: the phone
+    /// counts them, so they are sent late and never left out.
+    owed: u32,
 }
 
 /// Nanoseconds of the monotonic clock, the timestamps the phone is given
@@ -362,12 +377,19 @@ impl Machine {
     // --- Sending ---
 
     fn send_raw(&mut self, channel: u8, class: Class, msg_id: u16, body: &[u8]) {
+        if !self.queue(channel, class, msg_id, body) {
+            log::warn!("aa: outbox full, message {msg_id:#06x} dropped");
+        }
+    }
+
+    /// Into the outbox; false when it is full (or the body too long).
+    fn queue(&mut self, channel: u8, class: Class, msg_id: u16, body: &[u8]) -> bool {
         if body.len() > OUT_BODY {
             log::error!(
                 "aa: message {msg_id:#06x} of {} bytes does not fit",
                 body.len()
             );
-            return;
+            return true;
         }
         let mut m = OutMsg {
             channel,
@@ -377,9 +399,7 @@ impl Machine {
             body: [0; OUT_BODY],
         };
         m.body[..body.len()].copy_from_slice(body);
-        if !self.outbox.push_discard(Work::Msg(m)) {
-            log::warn!("aa: outbox full, message {msg_id:#06x} dropped");
-        }
+        self.outbox.push_discard(Work::Msg(m))
     }
 
     fn send(&mut self, channel: u8, class: Class, msg_id: u16, m: &impl prost::Message) {
@@ -642,7 +662,7 @@ impl Machine {
         }
         self.scratch = out;
         if done? {
-            log::info!("aa: tls up ({})", self.tls.cipher_name());
+            log::info!("aa: tls up ({})", self.tls.cipher_words());
             self.send(
                 CH_CONTROL,
                 Class::Plaintext,
@@ -700,6 +720,7 @@ impl Machine {
                     .map(|s| s.session_id)
                     .unwrap_or(0);
                 self.channels[slot].session = session;
+                self.channels[slot].owed = 0;
                 log::info!("aa: media start on channel {ch} (session {session})");
                 match ch {
                     CH_VIDEO => {
@@ -713,6 +734,7 @@ impl Machine {
             MSG_MEDIA_STOP => {
                 log::info!("aa: media stop on channel {ch}");
                 self.channels[slot].session = -1;
+                self.channels[slot].owed = 0;
                 match ch {
                     CH_VIDEO => {
                         if self.phase == Phase::Live {
@@ -779,16 +801,36 @@ impl Machine {
         None
     }
 
+    /// One more media message of the channel to acknowledge.
     fn ack(&mut self, ch: u8) {
-        let session = self.channels[usize::from(ch) % CH_COUNT].session;
-        self.send_signal(
-            ch,
-            MSG_MEDIA_ACK,
-            &proto::MediaAck {
-                session_id: session,
-                ack: Some(1),
-            },
-        );
+        self.channels[usize::from(ch) % CH_COUNT].owed += 1;
+        self.settle_acks(ch);
+    }
+
+    /// Queue the channel's owed acknowledgements, as many as the outbox
+    /// takes; the rest wait for the next media message or tick.
+    fn settle_acks(&mut self, ch: u8) {
+        let slot = usize::from(ch) % CH_COUNT;
+        let mut owed = self.channels[slot].owed;
+        if owed == 0 {
+            return;
+        }
+        let mut body = [0u8; 16];
+        let ack = proto::MediaAck {
+            session_id: self.channels[slot].session,
+            ack: Some(1),
+        };
+        let Ok(n) = proto::encode_into(&ack, &mut body) else {
+            log::error!("aa: a media acknowledgement does not fit");
+            return;
+        };
+        while owed > 0 && self.queue(ch, Class::EncSignal, MSG_MEDIA_ACK, &body[..n]) {
+            owed -= 1;
+        }
+        if owed > 0 {
+            log::debug!("aa: outbox full, {owed} acknowledgements of channel {ch} wait");
+        }
+        self.channels[slot].owed = owed;
     }
 
     fn set_mic(&mut self, open: bool) {
@@ -971,7 +1013,7 @@ impl Machine {
                 if !self.input_open() {
                     return;
                 }
-                let (w, h) = self.config.offer.size();
+                let (w, h) = self.config.offer.touchscreen();
                 if let Some(report) = touch_report(ts_ns, &contacts, count, w, h) {
                     self.send_signal(CH_INPUT, MSG_INPUT_REPORT, &report);
                 }
@@ -1124,6 +1166,9 @@ impl Machine {
         if self.ending {
             return;
         }
+        for ch in 0..CH_COUNT as u8 {
+            self.settle_acks(ch);
+        }
         if self.toggle_at != 0 && now >= self.toggle_at {
             self.toggle_at = 0;
             self.notify_focus(true, true);
@@ -1235,9 +1280,10 @@ pub fn button_action(button: PhoneButton) -> Option<Action> {
 }
 
 /// One touch frame as the phone wants it: every contact scaled from the
-/// panel's `TOUCH_SCALE` units to the video's pixels, the slot as the
-/// pointer id, and one action for the whole report, which names the
-/// contact that changed. Fixed point: a multiply and a divide per axis.
+/// panel's `TOUCH_SCALE` units to `width` x `height` pixels
+/// (`Offer::touchscreen`), the slot as the pointer id, and one action for
+/// the whole report, which names the contact that changed. Fixed point: a
+/// multiply and a divide per axis.
 pub fn touch_report(
     ts_ns: u64,
     contacts: &[Contact; MAX_SLOTS],
@@ -1382,10 +1428,10 @@ pub(crate) mod tests {
             let phase = Arc::new(AtomicU8::new(0));
             let name = Arc::new(OnceLock::new());
             let identity = Arc::new(OnceLock::new());
-            let force = config.force_chacha20;
+            let suites = config.suites;
             let mut m = Machine::new(
                 config,
-                Tls::new(force).unwrap(),
+                Tls::new(suites).unwrap(),
                 Arc::clone(&outbox),
                 ports,
                 Box::new(FakeSinks(Arc::clone(&sunk))),
@@ -1821,6 +1867,28 @@ pub(crate) mod tests {
                 vec![0x08, 0x05, 0x10, 0x01]
             )]
         );
+        // A full outbox drops no acknowledgement: what it has no room
+        // for goes with the next media message, or on the next tick.
+        let acks = |sent: Vec<Sent>| {
+            sent.iter()
+                .filter(|s| matches!(s, Sent::Msg(CH_VIDEO, _, MSG_MEDIA_ACK, _)))
+                .count()
+        };
+        for _ in 0..OUTBOX_DEPTH + 3 {
+            r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+                .unwrap();
+        }
+        assert_eq!(acks(r.sent()), OUTBOX_DEPTH);
+        r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+            .unwrap();
+        assert_eq!(acks(r.sent()), 4);
+        for _ in 0..OUTBOX_DEPTH + 2 {
+            r.phone_sends(CH_VIDEO, Class::EncSignal, MSG_MEDIA_DATA, &data)
+                .unwrap();
+        }
+        assert_eq!(acks(r.sent()), OUTBOX_DEPTH);
+        r.tick(1);
+        assert_eq!(acks(r.sent()), 2);
         // Parameter sets come without a timestamp and are flagged.
         let unit = r
             .phone_sends(
@@ -2239,6 +2307,45 @@ pub(crate) mod tests {
         assert!(r.sent().is_empty(), "rate limited");
         r.m.on_cmd(2000 + KEYFRAME_TOGGLE_MIN_GAP_MS, 0, Cmd::Keyframe);
         assert_eq!(focus_of(&r.sent()).len(), 1);
+    }
+
+    #[test]
+    fn touch_on_a_wide_panel_goes_to_the_content_area() {
+        // 1080p on a 1600x600 panel: the panel's 1600x600 shown, and
+        // touched in its own pixels.
+        let mut offer = Config::from_settings(&Settings::default()).offer;
+        offer.resolution = 3;
+        offer.panel = Some((1600, 600));
+        let mut contacts = [Contact::default(); MAX_SLOTS];
+        contacts[0] = Contact {
+            slot: 0,
+            x: TOUCH_SCALE / 4,
+            y: TOUCH_SCALE / 2,
+            phase: Touch::Down,
+        };
+        let at = |offer: &Offer, contacts: &[Contact; MAX_SLOTS]| {
+            let (w, h) = offer.touchscreen();
+            let t = touch_report(9, contacts, 1, w, h)
+                .unwrap()
+                .touch_event
+                .unwrap();
+            (t.pointer_data[0].x, t.pointer_data[0].y)
+        };
+        assert_eq!(at(&offer, &contacts), (400, 300));
+        // The panel's corners.
+        contacts[0].x = 0;
+        contacts[0].y = 0;
+        assert_eq!(at(&offer, &contacts), (0, 0));
+        contacts[0].x = TOUCH_SCALE;
+        contacts[0].y = TOUCH_SCALE;
+        assert_eq!(at(&offer, &contacts), (1600, 600));
+        // 720p does not cover it: 1280x480 of the picture.
+        offer.resolution = 2;
+        assert_eq!(at(&offer, &contacts), (1280, 480));
+        offer.resolution = 3;
+        // A panel of the picture's shape: as it always was.
+        offer.panel = Some((1920, 1080));
+        assert_eq!(at(&offer, &contacts), (1920, 1080));
     }
 
     #[test]

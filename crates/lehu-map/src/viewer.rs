@@ -30,6 +30,11 @@ impl DrawnRoute<'_> {
         self.kept.partition_point(|&i| i < step)
     }
 
+    /// The points drawn and, for each, its index in the whole route.
+    pub(crate) fn of<'a>(points: &'a [(i64, i64)], kept: &'a [usize]) -> DrawnRoute<'a> {
+        DrawnRoute { points, kept }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test<'a>(points: &'a [(i64, i64)], kept: &'a [usize]) -> DrawnRoute<'a> {
         DrawnRoute { points, kept }
@@ -41,6 +46,7 @@ pub type CameraMarks = Arc<[(i64, i64)]>;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use lehu_core::rotate::Rotate;
 use lehu_drm::{Canvas, Display, Show};
 
 use crate::drive::{Camera, Drive, Hold, NEAR_TURN_M, SpeedZoom, Steer};
@@ -48,7 +54,7 @@ use crate::hw::HwJpeg;
 use crate::labels::Names;
 use crate::nv12::{self, Surface};
 use crate::sprite::{MarkerPlane, Sprites};
-use crate::tiles::Tiles;
+use crate::tiles::{Limits, SMALL_AHEAD, Tiles};
 use crate::tileset::TileSet;
 use crate::track::ground_px;
 use crate::view::{Layout, TILE, View, WORLD_Z};
@@ -98,6 +104,12 @@ pub enum Marker {
 pub(crate) struct Progress {
     step: usize,
     at: (i64, i64),
+}
+
+impl Progress {
+    pub(crate) fn new(step: usize, at: (i64, i64)) -> Self {
+        Self { step, at }
+    }
 }
 
 struct Inner {
@@ -173,14 +185,19 @@ impl Viewer {
     /// The phone decoder's frames are held off the plane until `stop`.
     /// `night`: the night tiles, shown while `set_night` says so.
     /// `marker_plane`: where the marker goes, until `set_marker_plane`.
+    /// `small_memory`: the north-up canvases or the heading-up frames are
+    /// held, not both, and fewer tiles kept (`map.small-memory`).
     pub fn start(
         display: Arc<Display>,
         set: TileSet,
         night: Option<TileSet>,
         view: View,
         marker_plane: MarkerPlane,
+        small_memory: bool,
     ) -> Result<Self, String> {
-        let panel = (display.width(), display.height());
+        // The panel, or the part of a wide one the map has beside the
+        // screens' side panel: everything here is worked out for that.
+        let panel = display.canvas_area();
         // Enough whole tiles that the panel fits at any offset, and a tile
         // to spare each way: 1280 x 768 for 800 x 480.
         let cols = panel.0.div_ceil(TILE as u32) + 1;
@@ -256,10 +273,12 @@ impl Viewer {
         });
         // Heading-up frames: the panel and some road ahead and to the
         // sides, which the window moves over until the map turns again.
-        // Without the memory for them the map stays north up.
+        // Without the memory for them the map stays north up. Where
+        // memory is short they are made when the map is first turned,
+        // and the canvases let go for them.
         let up_size = (panel.0 + 2 * UP_SIDE, panel.1 + UP_ROOM);
         let mut ups = Vec::with_capacity(CANVASES);
-        for _ in 0..CANVASES {
+        for _ in 0..if small_memory { 0 } else { CANVASES } {
             match display.canvas(up_size.0, up_size.1, true) {
                 Ok(c) => ups.push(c),
                 Err(e) => {
@@ -310,6 +329,20 @@ impl Viewer {
                 h.set_full_range(full);
             }
             let mut tiles = Tiles::new(set, night, hw);
+            // A panel on its side: the tiles kept turned, as the canvases
+            // lie in their buffers.
+            tiles.set_turn(display.rotation());
+            let memory = Memory {
+                small: small_memory,
+                north: (w, h),
+                up: up_size,
+            };
+            if small_memory {
+                tiles.set_limits(memory.limits(Set::North));
+                memory.say(Set::North);
+            } else {
+                memory.say_both(!ups.is_empty());
+            }
             match test.as_str() {
                 "full" => tiles.set_test_tile(Some(true)),
                 "limited" => tiles.set_test_tile(Some(false)),
@@ -320,6 +353,7 @@ impl Viewer {
                 ups,
                 sprites,
                 marker_plane,
+                memory,
             };
             thread::Builder::new()
                 .name("map".into())
@@ -845,6 +879,233 @@ struct Frames {
     ups: Vec<Canvas>,
     sprites: Option<Sprites>,
     marker_plane: MarkerPlane,
+    memory: Memory,
+}
+
+/// Which of the map's pictures: the north-up canvases, or the heading-up
+/// frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Set {
+    North,
+    Up,
+}
+
+/// What the map's pictures and tiles take: the sizes of a canvas and of a
+/// heading-up frame, and whether memory is short (`map.small-memory`), so
+/// that only one of the two sets is held and the tiles kept are what its
+/// pictures want.
+#[derive(Clone, Copy)]
+struct Memory {
+    small: bool,
+    north: (u32, u32),
+    up: (u32, u32),
+}
+
+impl Memory {
+    fn size(&self, set: Set) -> (u32, u32) {
+        match set {
+            Set::North => self.north,
+            Set::Up => self.up,
+        }
+    }
+
+    /// The tiles kept while `set` is shown, where memory is short.
+    fn limits(&self, set: Set) -> Limits {
+        match set {
+            Set::North => {
+                Limits::small_north(self.north.0 / TILE as u32, self.north.1 / TILE as u32)
+            }
+            Set::Up => Limits::small_up(self.up),
+        }
+    }
+
+    /// The bytes of a set's pictures, NV12.
+    fn pictures(&self, set: Set) -> usize {
+        let (w, h) = self.size(set);
+        CANVASES * (w as usize * h as usize * 3 / 2)
+    }
+
+    /// Where memory is short: what the map may take as it is shown now.
+    fn say(&self, set: Set) {
+        let (w, h) = self.size(set);
+        let limits = self.limits(set);
+        log::info!(
+            "map: small memory, {}: {CANVASES} {} {w}x{h}, {:.1} MiB of video memory; up to {} tiles kept{}, {:.1} MiB, more only while one frame wants more",
+            match set {
+                Set::North => "north up",
+                Set::Up => "heading up",
+            },
+            match set {
+                Set::North => "canvases",
+                Set::Up => "frames",
+            },
+            mb(self.pictures(set)),
+            limits.buffers(),
+            match set {
+                Set::North => "",
+                Set::Up => ", the swapped ones among them",
+            },
+            mb(limits.bytes()),
+        );
+    }
+
+    /// Where there is room: what the map may take, all the time.
+    fn say_both(&self, ups: bool) {
+        let limits = Limits::ROOMY;
+        let pictures = self.pictures(Set::North) + if ups { self.pictures(Set::Up) } else { 0 };
+        log::info!(
+            "map: {CANVASES} canvases {}x{}{}, {:.1} MiB of video memory; up to {} tiles kept ({} decoded, {} swapped, {} spare), {:.1} MiB",
+            self.north.0,
+            self.north.1,
+            if ups {
+                format!(
+                    " and {CANVASES} heading-up frames {}x{}",
+                    self.up.0, self.up.1
+                )
+            } else {
+                String::new()
+            },
+            mb(pictures),
+            limits.buffers(),
+            limits.cached,
+            limits.swapped,
+            limits.spare,
+            mb(limits.bytes()),
+        );
+    }
+}
+
+/// Bytes in MiB.
+fn mb(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// What to do about the two sets of pictures where only one is held at a
+/// time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetStep {
+    /// Nothing.
+    Stay,
+    /// Make this set: it is asked for and not there.
+    Make(Set),
+    /// Let this set go: the other is held and has replaced it on the
+    /// panel.
+    Free(Set),
+}
+
+/// Where only one set of pictures is held at a time: what to do, and the
+/// set to draw now. `asked`: the set the map is to be shown from. `north`,
+/// `up`: the set is held. `on_panel`: the set of the picture on the panel.
+/// `may_make`: a set may be made now (none is waiting to be freed, and
+/// the last one refused was a while ago).
+///
+/// The set asked for is made while the other is still whole, and the
+/// other let go only once a picture of the new one has replaced its own
+/// on the panel: the old picture stays up meanwhile. A set that cannot
+/// be made leaves the map as it is, drawn from the set there is: north
+/// up when the frames cannot be had, and from the frames, with north up,
+/// when the canvases cannot be had back.
+pub(crate) fn set_step(
+    asked: Set,
+    north: bool,
+    up: bool,
+    on_panel: Option<Set>,
+    may_make: bool,
+) -> (SetStep, Set) {
+    let other = match asked {
+        Set::North => Set::Up,
+        Set::Up => Set::North,
+    };
+    let held = |set| match set {
+        Set::North => north,
+        Set::Up => up,
+    };
+    if !held(asked) {
+        let step = if may_make {
+            SetStep::Make(asked)
+        } else {
+            SetStep::Stay
+        };
+        (step, other)
+    } else if held(other) && on_panel != Some(other) {
+        (SetStep::Free(other), asked)
+    } else {
+        (SetStep::Stay, asked)
+    }
+}
+
+/// A set let go is freed this long after the other's picture replaced
+/// it: the panel has shown several refreshes of the new one by then, and
+/// a display that says a flip is done a refresh early is reading the old
+/// no more.
+const SET_FREE_AFTER: Duration = Duration::from_millis(100);
+
+/// A set that could not be made is tried again this much later.
+const SET_RETRY: Duration = Duration::from_secs(5);
+
+/// The way up of a heading-up frame that shows the map north up.
+const NORTH: (i32, i32) = (0, -65536);
+
+/// Where only one set of pictures is held at a time: how the change
+/// from one to the other stands.
+struct OneSet {
+    /// The way up asked for, as last seen.
+    asked: Option<(i32, i32)>,
+    /// A set let go, and when it is freed.
+    leaving: Vec<Canvas>,
+    free_at: Instant,
+    /// A set could not be made: not tried again before this.
+    retry_at: Option<Instant>,
+}
+
+impl OneSet {
+    fn asked(&self) -> Set {
+        if self.asked.is_some() {
+            Set::Up
+        } else {
+            Set::North
+        }
+    }
+
+    /// A set may be made at `now`.
+    fn may_make(&self, now: Instant) -> bool {
+        self.leaving.is_empty() && self.retry_at.is_none_or(|t| t <= now)
+    }
+
+    /// There is something to do at `now`: a set to free, to make or to
+    /// let go.
+    fn due(&self, north: bool, up: bool, on_panel: Option<Set>, now: Instant) -> bool {
+        (!self.leaving.is_empty() && self.free_at <= now)
+            || set_step(self.asked(), north, up, on_panel, self.may_make(now)).0 != SetStep::Stay
+    }
+
+    /// When to look again though nothing wakes the thread: a set is to
+    /// be freed, or one tried again.
+    fn wake_at(&self, now: Instant) -> Option<Instant> {
+        let free = (!self.leaving.is_empty()).then_some(self.free_at);
+        free.into_iter()
+            .chain(self.retry_at)
+            .filter(|t| *t > now)
+            .min()
+    }
+}
+
+/// A set of pictures of `size`, or the reason there is none: all of
+/// them, or none.
+fn canvas_set(display: &Display, size: (u32, u32)) -> Result<Vec<Canvas>, lehu_drm::Error> {
+    let mut set = Vec::with_capacity(CANVASES);
+    for _ in 0..CANVASES {
+        match display.canvas(size.0, size.1, true) {
+            Ok(c) => set.push(c),
+            Err(e) => {
+                for c in set {
+                    display.free_canvas(c);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(set)
 }
 
 fn run(
@@ -861,7 +1122,17 @@ fn run(
         mut ups,
         mut sprites,
         mut marker_plane,
+        memory,
     } = frames;
+    // Where memory is short: one set of pictures at a time, and the set
+    // of the picture on the panel.
+    let mut one_set = memory.small.then(|| OneSet {
+        asked: None,
+        leaving: Vec::new(),
+        free_at: Instant::now(),
+        retry_at: None,
+    });
+    let mut on_panel: Option<Set> = None;
     // The marker's plane changed: made anew before the next picture.
     let mut new_plane = false;
     let mut turn_mode;
@@ -880,6 +1151,8 @@ fn run(
     // A sprite canvas the driver would not show, kept to be freed.
     let mut retired: Vec<Canvas> = Vec::new();
     let mut heading: Option<(i32, i32)> = None;
+    // The way up asked for, as last seen (where both sets are held).
+    let mut asked: Option<(i32, i32)> = None;
     let mut heading_soon: Option<(i32, i32)>;
     let mut turning: f64;
     // What a frame takes, asked for to shown, smoothed; and the last
@@ -916,6 +1189,9 @@ fn run(
     // The tiles the drive will want next, decoded one at a time while
     // nothing is to be shown.
     let mut prefetch = Prefetch::default();
+    if memory.small {
+        prefetch.most = SMALL_AHEAD;
+    }
     loop {
         let want = {
             let mut inner = shared.lock();
@@ -952,8 +1228,18 @@ fn run(
                 if let Some(name) = inner.lap.take() {
                     up_stats.report(&name);
                 }
-                if inner.heading != heading {
-                    heading = inner.heading.filter(|_| !ups.is_empty());
+                if let Some(one) = one_set.as_mut() {
+                    // The set to show it from is seen to below.
+                    if inner.heading != one.asked {
+                        one.asked = inner.heading;
+                        shown = None;
+                    }
+                } else if inner.heading != asked {
+                    // Against what was asked, not what is drawn: without
+                    // the frames the two differ for good, and the loop
+                    // would never sleep.
+                    asked = inner.heading;
+                    heading = asked.filter(|_| !ups.is_empty());
                     shown = None;
                 }
                 if inner.marker_plane != marker_plane {
@@ -987,24 +1273,124 @@ fn run(
                     position = inner.position;
                     shown = None;
                 }
+                let now = Instant::now();
                 if inner.stop
                     || shown != Some(inner.want)
                     || ahead.is_some()
                     || zoom_anim.is_some()
                     || prefetch.pending()
+                    || one_set.as_ref().is_some_and(|o| {
+                        o.due(!canvases.is_empty(), !ups.is_empty(), on_panel, now)
+                    })
                 {
                     break;
                 }
-                inner = shared
-                    .wake
-                    .wait(inner)
-                    .unwrap_or_else(PoisonError::into_inner);
+                inner = match one_set.as_ref().and_then(|o| o.wake_at(now)) {
+                    Some(at) => {
+                        shared
+                            .wake
+                            .wait_timeout(inner, at.saturating_duration_since(now))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared
+                        .wake
+                        .wait(inner)
+                        .unwrap_or_else(PoisonError::into_inner),
+                };
             }
             if inner.stop {
                 break;
             }
             (shown != Some(inner.want) || zoom_anim.is_some()).then_some(inner.want)
         };
+        // Where memory is short: the set the map is shown from made when
+        // it is not there, the other let go once it is off the panel and
+        // freed a moment later.
+        if let Some(one) = one_set.as_mut() {
+            let now = Instant::now();
+            if !one.leaving.is_empty() && one.free_at <= now {
+                for c in one.leaving.drain(..) {
+                    display.free_canvas(c);
+                }
+            }
+            let (step, mut drawn) = set_step(
+                one.asked(),
+                !canvases.is_empty(),
+                !ups.is_empty(),
+                on_panel,
+                one.may_make(now),
+            );
+            match step {
+                // Shown from the set asked for: nothing left to try again.
+                SetStep::Stay if drawn == one.asked() => one.retry_at = None,
+                SetStep::Stay => {}
+                SetStep::Make(set) => match canvas_set(display, memory.size(set)) {
+                    Ok(new) => {
+                        match set {
+                            Set::North => {
+                                held = vec![None; new.len()];
+                                recent = [None, None];
+                                canvases = new;
+                            }
+                            Set::Up => {
+                                up_held = vec![None; new.len()];
+                                up_seq = vec![0; new.len()];
+                                recent_up = [None, None];
+                                ups = new;
+                            }
+                        }
+                        one.retry_at = None;
+                        tiles.set_limits(memory.limits(set));
+                        memory.say(set);
+                        drawn = set;
+                    }
+                    Err(e) => {
+                        // Said once, not at each try.
+                        if one.retry_at.is_none() {
+                            match set {
+                                Set::Up => log::warn!(
+                                    "map: no video memory to turn the map ({e}); north up meanwhile"
+                                ),
+                                Set::North => log::warn!(
+                                    "map: no video memory for the north-up canvases ({e}); north up on the heading-up frames meanwhile"
+                                ),
+                            }
+                        }
+                        one.retry_at = Some(now + SET_RETRY);
+                    }
+                },
+                SetStep::Free(set) => {
+                    match set {
+                        Set::North => {
+                            one.leaving.append(&mut canvases);
+                            held.clear();
+                            recent = [None, None];
+                            ahead = None;
+                        }
+                        Set::Up => {
+                            one.leaving.append(&mut ups);
+                            up_held.clear();
+                            up_seq.clear();
+                            recent_up = [None, None];
+                            zoom_anim = None;
+                        }
+                    }
+                    one.free_at = now + SET_FREE_AFTER;
+                }
+            }
+            let up = match drawn {
+                Set::Up => Some(one.asked.unwrap_or(NORTH)),
+                Set::North => None,
+            };
+            if up != heading {
+                heading = up;
+                shown = None;
+                if want.is_none() {
+                    continue;
+                }
+            }
+        }
         // Another plane for the marker: the old one taken down and freed
         // (the cursor would keep showing the old picture otherwise), the new
         // one made; the pictures composed afresh, with the marker in them
@@ -1174,6 +1560,7 @@ fn run(
                             ) {
                                 up_stats.shown();
                                 recent_up = [Some(a.frame), recent_up[0].filter(|&r| r != a.frame)];
+                                on_panel = Some(Set::Up);
                                 shared.lock().shown = true;
                             }
                             shown = Some(want);
@@ -1396,6 +1783,7 @@ fn run(
                                             if moving.step(&mut up_stats) {
                                                 recent_up =
                                                     [Some(j), recent_up[0].filter(|&r| r != j)];
+                                                on_panel = Some(Set::Up);
                                             }
                                         }
                                         if !moving.any {
@@ -1471,17 +1859,28 @@ fn run(
                     }
                     // Shown at once where the view is now, unless it went
                     // on further than the frame reaches: then the loop
-                    // again, with what is wanted now.
+                    // again, with what is wanted now. With the marker
+                    // drawn in, the frame has no road ahead of its window
+                    // and each is new anyway: it is shown as it was drawn
+                    // then, the marker in its place on it, or a drive that
+                    // moves a pixel while a frame is turned would have
+                    // every frame thrown away and none shown.
                     let now = {
                         let inner = shared.lock();
                         (inner.want, inner.heading, inner.position, inner.progress)
                     };
                     let h_now = now.1.map_or(h, unit_up);
-                    match place_up(&drawn, &now.0, h_now, size, panel, UP_LOOSE) {
-                        Some(src) => {
+                    let was = (job.view, job.h);
+                    let baked = sprites.is_none();
+                    match place_drawn(&drawn, (now.0, h_now), was, baked, size, panel) {
+                        Some((true, src)) => {
                             want = now.0;
                             position = now.2;
                             progress = now.3;
+                            just_drawn = Some((started, render_done_ms, joined_ms));
+                            (i, src)
+                        }
+                        Some((false, src)) => {
                             just_drawn = Some((started, render_done_ms, joined_ms));
                             (i, src)
                         }
@@ -1508,6 +1907,7 @@ fn run(
             {
                 up_stats.shown();
                 recent_up = [Some(i), recent_up[0].filter(|&r| r != i)];
+                on_panel = Some(Set::Up);
                 let shown_at = Instant::now();
                 let mut inner = shared.lock();
                 inner.shown = true;
@@ -1567,7 +1967,6 @@ fn run(
                 let w = h.layout.window(&want, panel)?;
                 let canvas = &mut canvases[i];
                 let (pitch, chroma) = (canvas.pitch(), canvas.chroma_offset());
-                let size = (canvas.width(), canvas.height());
                 if let Some(old) = h.marker {
                     // To even pixels, as the tiles are put back.
                     let rect = marker_rect(&h.layout, old);
@@ -1579,16 +1978,7 @@ fn run(
                     );
                     tiles.compose_rect(&h.layout, canvas.pixels(), pitch, chroma, rect);
                     if let Some(line) = drawn_route {
-                        draw_route(
-                            canvas.pixels(),
-                            pitch,
-                            chroma,
-                            size,
-                            &h.layout,
-                            rect,
-                            line,
-                            progress,
-                        );
+                        draw_route(&mut surface(canvas), &h.layout, rect, line, progress);
                     }
                     if let Some(n) = names.as_mut() {
                         draw_names(n, &mut surface(canvas), &h.layout, rect, tiles.night());
@@ -1597,7 +1987,7 @@ fn run(
                         draw_cameras(&mut surface(canvas), &h.layout, rect, c);
                     }
                 }
-                draw_marker(canvas.pixels(), pitch, chroma, size, &h.layout, baked);
+                draw_marker(&mut surface(canvas), &h.layout, baked);
                 held[i] = Some(Held {
                     layout: h.layout,
                     marker: baked,
@@ -1675,6 +2065,7 @@ fn run(
                 if recent[0] != Some(index) {
                     recent = [Some(index), recent[0]];
                 }
+                on_panel = Some(Set::North);
                 shared.lock().shown = true;
                 // Ready the canvas the view is heading for, unless one
                 // already holds it.
@@ -1691,6 +2082,7 @@ fn run(
     }
     canvases.extend(ups);
     canvases.extend(retired);
+    canvases.extend(one_set.into_iter().flat_map(|o| o.leaving));
     canvases.extend(sprites.into_iter().flat_map(Sprites::into_canvases));
     canvases
 }
@@ -1911,6 +2303,29 @@ fn place_up(
     Some([x as f32, y as f32, panel.0 as f32, panel.1 as f32])
 }
 
+/// Where a frame just turned is shown, and whether that is for the view
+/// as it is `now` (the view and its way up): for that when the frame
+/// holds it; else, with the marker drawn into the frame (`baked`), for
+/// the view it `was` drawn for, which it always holds. None: not shown,
+/// another is turned (with the marker on its plane the frame shown before
+/// was moved along meanwhile, and this one would step back).
+fn place_drawn(
+    drawn: &UpHeld,
+    now: (View, (i64, i64)),
+    was: (View, (i64, i64)),
+    baked: bool,
+    size: (u32, u32),
+    panel: (u32, u32),
+) -> Option<(bool, [f32; 4])> {
+    if let Some(src) = place_up(drawn, &now.0, now.1, size, panel, UP_LOOSE) {
+        return Some((true, src));
+    }
+    if !baked {
+        return None;
+    }
+    place_up(drawn, &was.0, was.1, size, panel, UP_LOOSE).map(|src| (false, src))
+}
+
 /// The part `src` scaled by `scale` about the view's point on the panel (2:
 /// twice the size); 1 as it is.
 fn scaled_src(src: [f32; 4], scale: f32, panel: (u32, u32)) -> [f32; 4] {
@@ -2000,7 +2415,6 @@ const PREFETCH_MAX: usize = 32;
 /// heading, without one) when the drive moves on to another tile or
 /// another zoom, and decoded one at a time while the map has nothing to
 /// show, nearest first.
-#[derive(Default)]
 struct Prefetch {
     keys: Vec<(u8, i64, i64)>,
     /// What the keys were planned for: the zoom and the drive's tile.
@@ -2008,6 +2422,22 @@ struct Prefetch {
     /// The names of this zoom and area (world pixels) to make ready once
     /// the tiles are, until none is left to do.
     names: Option<(u8, (i64, i64, i64, i64))>,
+    /// Tiles decoded for one plan at most, and how many it may still
+    /// have: all it has (`PREFETCH_MAX`), fewer where memory is short.
+    most: usize,
+    left: usize,
+}
+
+impl Default for Prefetch {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            planned: None,
+            names: None,
+            most: PREFETCH_MAX,
+            left: PREFETCH_MAX,
+        }
+    }
 }
 
 impl Prefetch {
@@ -2026,9 +2456,13 @@ impl Prefetch {
 
     /// The next tile not kept, when there is one.
     fn next(&mut self, tiles: &Tiles) -> Option<(u8, i64, i64)> {
+        if self.left == 0 {
+            self.keys.clear();
+        }
         while let Some(k) = self.keys.first().copied() {
             self.keys.remove(0);
             if !tiles.kept(k) {
+                self.left -= 1;
                 return Some(k);
             }
         }
@@ -2083,6 +2517,7 @@ impl Prefetch {
             },
         };
         self.keys = plan_tiles(&path, view.zoom, top_zoom);
+        self.left = self.most;
         // The names along the same stretch, at the zoom shown.
         let (mut metres, mut l, mut t, mut r, mut b) = (0.0, at.0, at.1, at.0, at.1);
         for (i, &p) in path.iter().enumerate() {
@@ -2279,18 +2714,11 @@ impl UpStats {
 }
 
 /// The marker on a canvas: the dot, or the arrow along its heading.
-fn draw_marker(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
-    layout: &Layout,
-    marker: Option<Marker>,
-) {
+fn draw_marker(out: &mut Surface<'_>, layout: &Layout, marker: Option<Marker>) {
     match marker {
-        Some(Marker::Dot(x, y)) => nv12::dot(dst, pitch, chroma, size, layout.pixel((x, y))),
+        Some(Marker::Dot(x, y)) => nv12::marker_on(out, layout.pixel((x, y)), None),
         Some(Marker::Arrow(x, y, heading)) => {
-            nv12::arrow(dst, pitch, chroma, size, layout.pixel((x, y)), heading);
+            nv12::marker_on(out, layout.pixel((x, y)), Some(heading));
         }
         None => {}
     }
@@ -2329,6 +2757,33 @@ const STILL_EVERY: u32 = 4;
 /// turning one takes on the board, and the refresh it waits for.
 const SOON_MS: u64 = 60;
 
+/// A heading-up frame for a panel with the marker drawn in (no plane
+/// for it), as the viewer turns it, for the pictures made without a
+/// display (`crate::offscreen`).
+pub(crate) struct UpFrame {
+    /// The frame's size.
+    pub size: (u32, u32),
+    /// Where the panel's window sits on it as drawn.
+    pub window: (u32, u32),
+    /// The anchor: where the view's point goes.
+    pub anchor: (i64, i64),
+    /// The first row drawn.
+    pub top: u32,
+}
+
+impl UpFrame {
+    pub(crate) fn of(panel: (u32, u32)) -> Self {
+        let size = (panel.0 + 2 * UP_SIDE, panel.1 + UP_ROOM);
+        let window = (UP_SIDE, size.1 - panel.1 - UP_BACK);
+        Self {
+            size,
+            window,
+            anchor: anchor_on(panel, window),
+            top: window.1,
+        }
+    }
+}
+
 /// The anchor on a frame whose window is at `window`.
 fn anchor_on(panel: (u32, u32), window: (u32, u32)) -> (i64, i64) {
     let a = panel_anchor(panel);
@@ -2343,7 +2798,7 @@ fn panel_anchor(panel: (u32, u32)) -> (i64, i64) {
 }
 
 /// The way up, 65536 long.
-fn unit_up(up: (i32, i32)) -> (i64, i64) {
+pub(crate) fn unit_up(up: (i32, i32)) -> (i64, i64) {
     let len = f64::from(up.0).hypot(f64::from(up.1)).max(1.0);
     (
         (f64::from(up.0) / len * 65536.0) as i64,
@@ -2415,8 +2870,7 @@ impl UpHeld {
     /// Where the panel's window for `view`, `h` up, sits on this frame
     /// (`size`): when the frame is turned near enough that way and the
     /// window lies inside what it has drawn.
-    #[cfg(test)]
-    fn window(
+    pub(crate) fn window(
         &self,
         view: &View,
         h: (i64, i64),
@@ -2458,14 +2912,18 @@ impl UpHeld {
     }
 }
 
-/// A canvas to draw on.
+/// A canvas to draw on: turned in its buffer where the display's
+/// screens are.
 fn surface(c: &mut Canvas) -> Surface<'_> {
     let (pitch, chroma, size) = (c.pitch(), c.chroma_offset(), (c.width(), c.height()));
+    let turn = c.rotation();
     Surface {
         pixels: c.pixels(),
         pitch,
         chroma,
         size,
+        turn,
+        whole: size,
     }
 }
 
@@ -2473,6 +2931,13 @@ fn surface(c: &mut Canvas) -> Surface<'_> {
 /// the tiles turned so that `h` points up, the view's point at `anchor`;
 /// then the route, the names over it, and the marker (if it is to be
 /// drawn in), turned the same way. What the frame then holds.
+///
+/// All of it as the user sees the frame. Where it lies turned in its
+/// buffer (`Surface::turn`, a panel on its side) the buffer's rows are
+/// made as they lie, in the one pass: a pixel right in the buffer is a
+/// pixel up or down to the user, so the step along a buffer row is the
+/// frame's step down or up, and the tiles are sampled along that; the
+/// same samples as the upright frame's, each where the turn puts it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_up(
     tiles: &mut Tiles,
@@ -2527,26 +2992,38 @@ pub(crate) fn render_up(
     let ty1 = ys.max().unwrap_or(0).div_euclid(tile);
     let (cols, rows) = ((tx1 - tx0 + 1) as usize, (ty1 - ty0 + 1) as usize);
     {
+        // The part drawn as it lies in the buffer, the anchor's pixel
+        // there, and the map's steps along the buffer's rows and down
+        // them: the frame's own, or turned with it.
+        let (bl, bt, br, bb) = out.edges((l, t, r, ht));
+        let b_anchor = out.pixel(anchor);
+        let (b_across, b_down) = match out.turn {
+            Rotate::None => (across, down),
+            Rotate::Right => ((-down.0, -down.1), across),
+            Rotate::Left => (down, (-across.0, -across.1)),
+        };
         let clock = Instant::now();
         let swaps = tiles.swaps;
-        let grid = tiles.grid_for(view.zoom, (tx0, ty0), cols, rows, across);
+        let grid = tiles.grid_for(view.zoom, (tx0, ty0), cols, rows, b_across);
         cost.swapped = u32::from(grid.swapped);
         cost.tiles = clock.elapsed();
         let clock = Instant::now();
         let origin = (p.0 - tx0 * tile, p.1 - ty0 * tile);
-        // From row `top`: its luma, and its chroma's place from there.
-        let skip = top as usize * pitch + sides as usize;
+        // From the part's first row: its luma, and its chroma's place
+        // from there.
+        let skip = bt as usize * pitch + bl as usize;
         nv12::rotate_with(
             &grid,
             &mut out.pixels[skip..],
             pitch,
-            chroma - (top as usize / 2) * pitch,
-            (size.0 - 2 * sides, size.1 - top),
+            chroma - (bt as usize / 2) * pitch,
+            ((br - bl) as u32, (bb - bt) as u32),
             origin,
-            (anchor.0 - l, anchor.1 - t),
-            across,
-            down,
+            (b_anchor.0 - bl, b_anchor.1 - bt),
+            b_across,
+            b_down,
             colour,
+            out.turn,
         );
         cost.rotate = clock.elapsed();
         cost.swaps = tiles.swaps - swaps;
@@ -2555,16 +3032,7 @@ pub(crate) fn render_up(
     if let Some(line) = route {
         let points: Vec<(i64, i64)> = line.points.iter().map(|&q| held.sixteenth(q)).collect();
         let split = progress.map(|q| (line.step(q.step), held.sixteenth(q.at)));
-        draw_split(
-            out.pixels,
-            pitch,
-            chroma,
-            size,
-            (l, t, r, ht),
-            &points,
-            split,
-            shrink,
-        );
+        draw_split(out, (l, t, r, ht), &points, split, shrink);
     }
     // The part drawn, on the map, in world pixels.
     let area = {
@@ -2598,18 +3066,15 @@ pub(crate) fn render_up(
     match marker {
         Some(Marker::Dot(x, y)) => {
             let at = held.sixteenth((x, y));
-            nv12::dot(out.pixels, pitch, chroma, size, (at.0 >> 4, at.1 >> 4));
+            nv12::marker_on(out, (at.0 >> 4, at.1 >> 4), None);
         }
         Some(Marker::Arrow(x, y, m)) => {
             let at = held.sixteenth((x, y));
             let turned = held.turn((i64::from(m.0), i64::from(m.1)));
-            nv12::arrow(
-                out.pixels,
-                pitch,
-                chroma,
-                size,
+            nv12::marker_on(
+                out,
                 (at.0 >> 4, at.1 >> 4),
-                (turned.0 as i32, turned.1 as i32),
+                Some((turned.0 as i32, turned.1 as i32)),
             );
         }
         None => {}
@@ -2620,12 +3085,8 @@ pub(crate) fn render_up(
 
 /// The route on a canvas, only inside `clip` (its pixels), grey up to
 /// `progress`.
-#[allow(clippy::too_many_arguments)]
 fn draw_route(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
+    out: &mut Surface<'_>,
     layout: &Layout,
     clip: (i64, i64, i64, i64),
     line: DrawnRoute<'_>,
@@ -2633,22 +3094,30 @@ fn draw_route(
 ) {
     let points: Vec<(i64, i64)> = line.points.iter().map(|&p| layout.sixteenth(p)).collect();
     let split = progress.map(|p| (line.step(p.step), layout.sixteenth(p.at)));
-    draw_split(dst, pitch, chroma, size, clip, &points, split, 1);
+    draw_split(out, clip, &points, split, 1);
 }
 
-/// The route's points (1/16 px of the canvas), grey behind the split: the
-/// points before `step`, then `at`.
-#[allow(clippy::too_many_arguments)]
+/// The route's points (1/16 px of the picture), grey behind the split:
+/// the points before `step`, then `at`. Only inside `clip`. The line is
+/// drawn where it lies in the buffer, along the buffer's rows: its
+/// points and the clip put there first.
 fn draw_split(
-    dst: &mut [u8],
-    pitch: usize,
-    chroma: usize,
-    size: (u32, u32),
+    out: &mut Surface<'_>,
     clip: (i64, i64, i64, i64),
     points: &[(i64, i64)],
     split: Option<(usize, (i64, i64))>,
     shrink: i64,
 ) {
+    let (size, clip) = (out.bounds(), out.edges(clip));
+    let turned: Vec<(i64, i64)>;
+    let points = if out.turn.turned() {
+        turned = points.iter().map(|&p| out.point(p)).collect();
+        &turned[..]
+    } else {
+        points
+    };
+    let split = split.map(|(step, at)| (step, out.point(at)));
+    let (dst, pitch, chroma) = (&mut *out.pixels, out.pitch, out.chroma);
     match split {
         Some((step, at)) if 0 < step && step < points.len() => {
             let mut behind = points[..step].to_vec();
@@ -2738,13 +3207,10 @@ fn signs(
             continue;
         }
         let at = place(c);
+        let (bounds, edges) = (out.bounds(), out.edges(clip));
+        let at = out.pixel((at.0 >> 4, at.1 >> 4));
         nv12::camera_sign(
-            out.pixels,
-            out.pitch,
-            out.chroma,
-            out.size,
-            clip,
-            (at.0 >> 4, at.1 >> 4),
+            out.pixels, out.pitch, out.chroma, bounds, edges, at, out.turn,
         );
     }
 }
@@ -2775,39 +3241,51 @@ fn compose_free(
     progress: Option<Progress>,
 ) -> Option<usize> {
     let index = (0..canvases.len()).find(|i| !recent.contains(&Some(*i)))?;
-    let canvas = &mut canvases[index];
-    let (pitch, chroma) = (canvas.pitch(), canvas.chroma_offset());
-    let size = (canvas.width(), canvas.height());
     held[index] = None;
-    tiles.compose(layout, canvas.pixels(), pitch, chroma);
-    if let Some(line) = route {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_route(
-            canvas.pixels(),
-            pitch,
-            chroma,
-            size,
-            layout,
-            whole,
-            line,
-            progress,
-        );
-    }
-    if let Some(n) = names {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_names(n, &mut surface(canvas), layout, whole, tiles.night());
-    }
-    if let Some(c) = cameras {
-        let whole = (0, 0, i64::from(size.0), i64::from(size.1));
-        draw_cameras(&mut surface(canvas), layout, whole, c);
-    }
-    draw_marker(canvas.pixels(), pitch, chroma, size, layout, position);
+    let out = &mut surface(&mut canvases[index]);
+    render_north(
+        tiles, names, out, layout, position, route, cameras, progress,
+    );
     held[index] = Some(Held {
         layout: *layout,
         marker: position,
         progress,
     });
     Some(index)
+}
+
+/// A north-up canvas of `layout` on `out`, which is its size: the tiles,
+/// then the route, the names, the speed cameras and the marker over them.
+/// Where the canvas lies turned in its buffer (a panel on its side) each
+/// is put where it lies there: the tiles are kept turned, so a tile's row
+/// is still a copy. What the tiles alone took.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_north(
+    tiles: &mut Tiles,
+    names: Option<&mut Names>,
+    out: &mut Surface<'_>,
+    layout: &Layout,
+    position: Option<Marker>,
+    route: Option<DrawnRoute<'_>>,
+    cameras: Option<&[(i64, i64)]>,
+    progress: Option<Progress>,
+) -> Duration {
+    let size = out.size;
+    let whole = (0, 0, i64::from(size.0), i64::from(size.1));
+    let started = Instant::now();
+    tiles.compose(layout, out.pixels, out.pitch, out.chroma);
+    let composed = started.elapsed();
+    if let Some(line) = route {
+        draw_route(out, layout, whole, line, progress);
+    }
+    if let Some(n) = names {
+        draw_names(n, out, layout, whole, tiles.night());
+    }
+    if let Some(c) = cameras {
+        draw_cameras(out, layout, whole, c);
+    }
+    draw_marker(out, layout, position);
+    composed
 }
 
 #[cfg(test)]
@@ -2841,6 +3319,214 @@ mod tests {
         assert_eq!(dps, -45.0);
     }
 
+    #[test]
+    fn one_set_at_a_time_is_made_before_the_other_is_let_go() {
+        use Set::{North, Up};
+        use SetStep::{Free, Make, Stay};
+        // As asked, the other not held: nothing to do.
+        assert_eq!(
+            set_step(North, true, false, Some(North), true),
+            (Stay, North)
+        );
+        assert_eq!(set_step(Up, false, true, Some(Up), true), (Stay, Up));
+        // Heading up asked for: the frames made while the canvases are
+        // whole, the canvas shown left on the panel until a frame has
+        // replaced it, and only then let go.
+        assert_eq!(
+            set_step(Up, true, false, Some(North), true),
+            (Make(Up), North)
+        );
+        assert_eq!(set_step(Up, true, true, Some(North), true), (Stay, Up));
+        assert_eq!(set_step(Up, true, true, Some(Up), true), (Free(North), Up));
+        // And back.
+        assert_eq!(
+            set_step(North, false, true, Some(Up), true),
+            (Make(North), Up)
+        );
+        assert_eq!(set_step(North, true, true, Some(Up), true), (Stay, North));
+        assert_eq!(
+            set_step(North, true, true, Some(North), true),
+            (Free(Up), North)
+        );
+        // No set may be made now (one refused of late, or one not freed
+        // yet): the map stays on the set there is.
+        assert_eq!(set_step(Up, true, false, Some(North), false), (Stay, North));
+        assert_eq!(set_step(North, false, true, Some(Up), false), (Stay, Up));
+        // North up asked for again before a frame was shown: the frames,
+        // never on the panel, go.
+        assert_eq!(
+            set_step(North, true, true, Some(North), true),
+            (Free(Up), North)
+        );
+        // Nothing on the panel yet: the set not asked for goes at once.
+        assert_eq!(set_step(Up, true, true, None, true), (Free(North), Up));
+    }
+
+    /// The viewer's sets as `set_step` moves them, without a display:
+    /// what is held, what is on the panel and what was let go.
+    struct Sets {
+        north: bool,
+        up: bool,
+        on_panel: Option<Set>,
+        /// Making a set is refused.
+        refuse: bool,
+        made: u32,
+    }
+
+    impl Sets {
+        /// One pass of the viewer's loop with `asked`: the step taken,
+        /// then a picture of the set drawn shown. The set drawn.
+        fn pass(&mut self, asked: Set) -> Set {
+            let (step, mut drawn) = set_step(asked, self.north, self.up, self.on_panel, true);
+            match step {
+                SetStep::Stay => {}
+                SetStep::Make(set) => {
+                    if !self.refuse {
+                        match set {
+                            Set::North => self.north = true,
+                            Set::Up => self.up = true,
+                        }
+                        self.made += 1;
+                        drawn = set;
+                    }
+                }
+                SetStep::Free(set) => {
+                    assert_ne!(self.on_panel, Some(set), "the set on the panel is let go");
+                    match set {
+                        Set::North => self.north = false,
+                        Set::Up => self.up = false,
+                    }
+                }
+            }
+            let held = match drawn {
+                Set::North => self.north,
+                Set::Up => self.up,
+            };
+            assert!(held, "drawn from a set that is not held");
+            self.on_panel = Some(drawn);
+            drawn
+        }
+    }
+
+    #[test]
+    fn the_sets_change_over_a_drive_and_stay_when_one_is_refused() {
+        use Set::{North, Up};
+        let mut s = Sets {
+            north: true,
+            up: false,
+            on_panel: None,
+            refuse: false,
+            made: 0,
+        };
+        assert_eq!(s.pass(North), North);
+        // A drive starts: the first pass makes the frames and shows one,
+        // the second lets the canvases go.
+        assert_eq!(s.pass(Up), Up);
+        assert!(s.north && s.up, "both held until a frame is shown");
+        assert_eq!(s.pass(Up), Up);
+        assert!(!s.north && s.up);
+        for _ in 0..10 {
+            assert_eq!(s.pass(Up), Up);
+        }
+        assert_eq!(s.made, 1, "made once for the drive");
+        // The user pans: north up again, the frames go a pass later.
+        assert_eq!(s.pass(North), North);
+        assert!(s.north && s.up);
+        assert_eq!(s.pass(North), North);
+        assert!(s.north && !s.up);
+        // No memory for the frames: north up, whatever is asked.
+        s.refuse = true;
+        for _ in 0..5 {
+            assert_eq!(s.pass(Up), North);
+            assert!(s.north && !s.up);
+        }
+        // Then there is.
+        s.refuse = false;
+        assert_eq!(s.pass(Up), Up);
+        assert_eq!(s.pass(Up), Up);
+        assert!(!s.north && s.up);
+        // No memory to have the canvases back: the frames keep showing.
+        s.refuse = true;
+        for _ in 0..5 {
+            assert_eq!(s.pass(North), Up);
+            assert!(!s.north && s.up);
+        }
+        s.refuse = false;
+        assert_eq!(s.pass(North), North);
+        assert_eq!(s.pass(North), North);
+        assert!(s.north && !s.up);
+        // To and fro at every pass: never without a set, never the one
+        // on the panel let go (`pass` asserts both).
+        for i in 0..40 {
+            s.refuse = i % 7 == 3;
+            s.pass(if i % 3 == 0 { Up } else { North });
+            assert!(s.north || s.up);
+        }
+    }
+
+    #[test]
+    fn a_set_let_go_is_freed_later_and_one_refused_tried_again() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut one = OneSet {
+            asked: None,
+            leaving: Vec::new(),
+            free_at: t0,
+            retry_at: None,
+        };
+        // North up on the canvases: nothing to do, nothing to wake for.
+        assert!(!one.due(true, false, Some(Set::North), at(0)));
+        assert_eq!(one.wake_at(at(0)), None);
+        // Heading up asked for: the frames are to be made.
+        one.asked = Some((1, 0));
+        assert!(one.due(true, false, Some(Set::North), at(0)));
+        // Refused: not due again until it may be tried, and woken then.
+        one.retry_at = Some(at(0) + SET_RETRY);
+        assert!(!one.due(true, false, Some(Set::North), at(100)));
+        assert_eq!(one.wake_at(at(100)), Some(at(0) + SET_RETRY));
+        assert!(one.due(true, false, Some(Set::North), at(0) + SET_RETRY));
+        assert_eq!(one.wake_at(at(0) + SET_RETRY), None);
+        // Made, a frame not yet shown: the canvases stay; shown, they go.
+        one.retry_at = None;
+        assert!(!one.due(true, true, Some(Set::North), at(200)));
+        assert!(one.due(true, true, Some(Set::Up), at(200)));
+    }
+
+    #[test]
+    fn fewer_tiles_are_decoded_ahead_where_memory_is_short() {
+        let dir = crate::tests::temp("ahead-small");
+        std::fs::write(dir.join("map.toml"), crate::tests::META).unwrap();
+        let tiles = Tiles::new(TileSet::open(&dir).unwrap(), None, None);
+        let view = |x: i64| View {
+            zoom: 16,
+            x,
+            y: 300_000_000,
+        };
+        let east = |x: i64| Some(Marker::Arrow(x, 300_000_000, (1024, 0)));
+        let taken = |p: &mut Prefetch| std::iter::from_fn(|| p.next(&tiles)).count();
+        // As ever: every tile planned.
+        let mut all = Prefetch::default();
+        all.plan(&view(200_000_000), None, None, east(200_000_000), 18);
+        let planned = all.keys.len();
+        assert!(planned > 2 * SMALL_AHEAD, "{planned} planned");
+        assert_eq!(taken(&mut all), planned);
+        // Short of memory: the nearest few of them, for each plan.
+        let mut few = Prefetch {
+            most: SMALL_AHEAD,
+            ..Prefetch::default()
+        };
+        few.plan(&view(200_000_000), None, None, east(200_000_000), 18);
+        let first: Vec<_> = few.keys[..SMALL_AHEAD].to_vec();
+        let mut got = Vec::new();
+        while let Some(k) = few.next(&tiles) {
+            got.push(k);
+        }
+        assert_eq!(got, first);
+        assert!(few.keys.is_empty());
+        few.plan(&view(201_000_000), None, None, east(201_000_000), 18);
+        assert_eq!(taken(&mut few), SMALL_AHEAD);
+    }
+
     const PANEL: (u32, u32) = (800, 480);
     const SIZE: (u32, u32) = (PANEL.0 + 2 * UP_SIDE, PANEL.1 + UP_ROOM);
     const WINDOW: (u32, u32) = (UP_SIDE, SIZE.1 - PANEL.1 - UP_BACK);
@@ -2856,6 +3542,117 @@ mod tests {
             div: 1,
             rough: false,
         }
+    }
+
+    /// A drive straight on at `kmh`, the marker drawn into the frames (no
+    /// plane for it), on the 1160 x 600 the map has of a 1600 x 600 panel:
+    /// each frame turned for the view at its start and shown `ms` later,
+    /// when the view has moved on. How many of `frames` are shown;
+    /// `as_drawn` false: as it was before, only those that hold the view
+    /// as it is by then.
+    fn shown_on_a_drive(zoom: u8, kmh: f64, ms: f64, frames: u32, as_drawn: bool) -> u32 {
+        let panel = (1160, 600);
+        let frame = UpFrame::of(panel);
+        // Northwards in Luxembourg: up the frame.
+        let h = unit_up((0, -1));
+        let start = crate::view::world_from_degrees(49.6116, 6.13).unwrap();
+        let px = kmh / 3.6 * ms / 1000.0 / crate::track::metres_per_px(start.1);
+        let at = |n: u32| View {
+            zoom,
+            x: start.0,
+            y: start.1 - (f64::from(n) * px) as i64,
+        };
+        (0..frames)
+            .filter(|&n| {
+                let was = at(n);
+                let drawn = UpHeld {
+                    zoom,
+                    p: (fine(zoom, was.x), fine(zoom, was.y)),
+                    h,
+                    anchor: frame.anchor,
+                    top: frame.top,
+                    progress: None,
+                    div: 1,
+                    rough: false,
+                };
+                let now = (at(n + 1), h);
+                place_drawn(&drawn, now, (was, h), as_drawn, frame.size, panel).is_some()
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn a_frame_with_the_marker_drawn_in_is_shown_though_the_drive_moved_on() {
+        // What went wrong on a unit without a plane for the marker: the
+        // frame has no road ahead of its window, so once the drive moved
+        // a pixel of the zoom while a frame was turned (27 ms there; at
+        // 50 km/h a quarter of a pixel at zoom 16, one at zoom 18) the
+        // frame no longer held the view, was thrown away and the next
+        // turned, for as long as the drive kept its speed.
+        let panel = (1160, 600);
+        let frame = UpFrame::of(panel);
+        let h = unit_up((0, -1));
+        let view = View {
+            zoom: 18,
+            x: 140_000_000 << 2,
+            y: 90_000_000 << 2,
+        };
+        let drawn = UpHeld {
+            zoom: 18,
+            p: (fine(18, view.x), fine(18, view.y)),
+            h,
+            anchor: frame.anchor,
+            top: frame.top,
+            progress: None,
+            div: 1,
+            rough: false,
+        };
+        let s = WORLD_Z - 18;
+        let on = View {
+            y: view.y - (1 << s),
+            ..view
+        };
+        assert_eq!(place_up(&drawn, &on, h, frame.size, panel, UP_LOOSE), None);
+        // With the marker on its plane that stays so: another is turned.
+        assert_eq!(
+            place_drawn(&drawn, (on, h), (view, h), false, frame.size, panel),
+            None
+        );
+        // Drawn in: shown as it was drawn, the window where it was.
+        let (now, src) = place_drawn(&drawn, (on, h), (view, h), true, frame.size, panel).unwrap();
+        assert!(!now);
+        assert_eq!(
+            src,
+            [
+                frame.window.0 as f32,
+                frame.window.1 as f32,
+                panel.0 as f32,
+                panel.1 as f32
+            ]
+        );
+        // A view it still holds (not moved, or moved back a little) is
+        // shown as it is now.
+        let back = View {
+            y: view.y + (3 << s),
+            ..view
+        };
+        let (now, _) = place_drawn(&drawn, (back, h), (view, h), true, frame.size, panel).unwrap();
+        assert!(now);
+        // Along a drive every frame is shown, at the set's last zoom and
+        // one and two past it, slow and fast.
+        for zoom in [16, 17, 18] {
+            for kmh in [0.0, 5.0, 50.0, 130.0] {
+                assert_eq!(
+                    shown_on_a_drive(zoom, kmh, 27.0, 400, true),
+                    400,
+                    "zoom {zoom} at {kmh} km/h"
+                );
+            }
+        }
+        // As it was: most frames shown at zoom 16, next to none at 18.
+        let before = |zoom| shown_on_a_drive(zoom, 50.0, 27.0, 400, false);
+        assert!(before(16) > 200, "{} at zoom 16", before(16));
+        assert!(before(18) < 40, "{} at zoom 18", before(18));
     }
 
     /// `view` moved `dx`, `dy` pixels of its zoom.

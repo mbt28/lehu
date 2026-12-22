@@ -74,6 +74,9 @@ const HOUSE_STREETS: usize = 24;
 /// The number of the house nearest a number not on its street, at most
 /// this far from it.
 const NEAREST_HOUSE: u32 = 20;
+/// `next_letters` reads at most this many names: words that match more
+/// light every key.
+const NEXT_READ: usize = 20_000;
 /// Words typed short as they are written on signs and letters, which no
 /// name's word begins with, and the words the names have in full.
 const SHORT: [(&str, &str); 4] = [
@@ -462,6 +465,127 @@ impl Places {
             .collect()
     }
 
+    /// The letters that can be typed next and still find something, for a
+    /// keyboard that lights only those: bit n is the letter a + n. The
+    /// word being typed (after the last space; none after a space) must
+    /// stay the beginning of a word of a name that every word before it
+    /// matches, as `search` matches them; any other letter would find
+    /// nothing. None where it cannot tell, and every key should stay lit:
+    /// an index without words (before version 3), a number typed (a house
+    /// or a postcode), or words so common that reading what they match
+    /// would take too long.
+    pub fn next_letters(&self, query: &str) -> Option<u32> {
+        if !self.indexed {
+            return None;
+        }
+        let q = fold(query);
+        let mut words: Vec<&str> = q.split(' ').filter(|w| !w.is_empty()).collect();
+        // A space (or nothing) last: a new word begins.
+        let prefix = match query.chars().last() {
+            Some(c) if c.is_alphanumeric() => words.pop().unwrap_or(""),
+            _ => "",
+        };
+        if prefix.starts_with(|c: char| c.is_ascii_digit())
+            || words
+                .iter()
+                .any(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let done: Vec<&str> = words
+            .iter()
+            .map(|&w| SHORT.iter().find(|s| s.0 == w).map_or(w, |s| s.1))
+            .collect();
+        let p = prefix.as_bytes();
+        let mut mask = 0u32;
+        let mut letter = |word: &[u8]| {
+            if word.len() > p.len()
+                && word.starts_with(p)
+                && let c @ b'a'..=b'z' = word[p.len()]
+            {
+                mask |= 1 << (c - b'a');
+            }
+        };
+        // A short form, as on signs ("kr" may become "krt"), where its long
+        // form would find something: bit n for SHORT[n].
+        let mut shorts = 0u32;
+        let mut long_in = |name: &[u8]| {
+            for (n, (_, long)) in SHORT.iter().enumerate() {
+                if begins_a_word(name, long.as_bytes()) {
+                    shorts |= 1 << n;
+                }
+            }
+        };
+        let w = self.blob.words();
+        let text = self.text();
+        if done.is_empty() {
+            // The first word: the words that begin with it, one of each
+            // next letter (a jump past the rest of that letter's).
+            let index = w[self.word_at..self.town_first_at].as_chunks::<WORD>().0;
+            let key = |i: usize| short_bytes(text, index[i][0]);
+            let mut at = index.partition_point(|x| short_bytes(text, x[0]) < p);
+            let mut next = p.to_vec();
+            while at < index.len() && key(at).starts_with(p) {
+                let k = key(at);
+                if k.len() == p.len() {
+                    at += 1;
+                    continue;
+                }
+                letter(k);
+                // Past every word with this next byte.
+                next.truncate(p.len());
+                next.push(k[p.len()].saturating_add(1));
+                at += index[at..].partition_point(|x| short_bytes(text, x[0]) < next.as_slice());
+                if k[p.len()] == u8::MAX {
+                    break;
+                }
+            }
+            // (A town's name alone finds nothing: `search` wants a word of
+            // the name.)
+            for (_, long) in SHORT {
+                let l = long.as_bytes();
+                let at = index.partition_point(|x| short_bytes(text, x[0]) < l);
+                if at < index.len() && key(at).starts_with(l) {
+                    long_in(l);
+                }
+            }
+            return Some(with_shorts(mask, shorts, p));
+        }
+        let list = self.candidates(&done)?;
+        if list.len() > NEXT_READ {
+            return None;
+        }
+        let towns = &w[self.town_at..self.entry_at];
+        let entries = w[self.entry_at..self.poi_at].as_chunks::<ENTRY>().0;
+        for i in list {
+            let e = &entries[i as usize];
+            let key = short_bytes(text, e[3]);
+            let town = short_bytes(text, towns[(e[4] & 0xFFFF) as usize * TOWN + 1]);
+            let mut in_name = false;
+            let mut all = true;
+            for word in &done {
+                if begins_a_word(key, word.as_bytes()) {
+                    in_name = true;
+                } else if !begins_a_word(town, word.as_bytes()) {
+                    all = false;
+                    break;
+                }
+            }
+            if !all {
+                continue;
+            }
+            key.split(|&c| c == b' ').for_each(&mut letter);
+            long_in(key);
+            // A name none of the words is in needs this one in it; else
+            // it may be the town's.
+            if in_name {
+                town.split(|&c| c == b' ').for_each(&mut letter);
+                long_in(town);
+            }
+        }
+        Some(with_shorts(mask, shorts, p))
+    }
+
     /// The entries a search reads: of the words typed, the one the fewest
     /// entries can match is looked up, in the words and in the towns it
     /// begins a word of (every entry that matches has it in its name or
@@ -773,6 +897,18 @@ fn ascending(first: &[u32], end: usize) -> bool {
 }
 
 /// `word` begins one of the words of `key` (single spaces between them).
+/// `mask` with the next letters of the short forms in `shorts` (bit n
+/// for SHORT[n]) that `prefix`, the word being typed, begins.
+fn with_shorts(mut mask: u32, shorts: u32, prefix: &[u8]) -> u32 {
+    for (n, (short, _)) in SHORT.iter().enumerate() {
+        let short = short.as_bytes();
+        if shorts & (1 << n) != 0 && short.len() > prefix.len() && short.starts_with(prefix) {
+            mask |= 1 << (short[prefix.len()] - b'a');
+        }
+    }
+    mask
+}
+
 fn begins_a_word(key: &[u8], word: &[u8]) -> bool {
     if word.is_empty() {
         return true;

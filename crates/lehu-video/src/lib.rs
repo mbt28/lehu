@@ -37,9 +37,10 @@ mod present;
 mod probe;
 mod resync;
 mod stats;
+mod turn;
 mod unit;
 
 pub use choice::{android_codecs, carplay_codec};
-pub use decoder::{Decoder, Error, KeyframeRequest, Options, Stats};
-pub use probe::{Caps, Codec, Ffmpeg, Format, Hardware, Support, caps, hw_available};
+pub use decoder::{Content, Decoder, Error, KeyframeRequest, Options, Stats};
+pub use probe::{Caps, Codec, Ffmpeg, Format, Hardware, Support, caps, h264_only, hw_available};
 pub use unit::{AccessUnit, PADDING};

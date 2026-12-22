@@ -16,19 +16,37 @@ use crate::test_host::{Call, TestHost};
 const W: u32 = 800;
 const H: u32 = 480;
 
+thread_local! {
+    /// How wide this test's panel is: `W`, or a wide one's (`wide_osd`).
+    static WIDTH: std::cell::Cell<u32> = const { std::cell::Cell::new(W) };
+}
+
 /// A surface that remembers the bands it was given.
 #[derive(Default)]
 struct Sink(Vec<(u32, u32)>);
 
 impl Surface for Sink {
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]) {
-        assert_eq!(pixels.len(), (y1 - y0) as usize * W as usize);
-        self.0.push((y0, y1));
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    ) {
+        assert_eq!(stride, WIDTH.get() as usize);
+        assert!(width > 0 && height > 0 && x + width <= WIDTH.get());
+        assert_eq!(
+            pixels.len(),
+            (height as usize - 1) * stride + width as usize
+        );
+        self.0.push((y, y + height));
     }
 }
 
 fn osd(host: TestHost) -> Osd<TestHost> {
-    let mut osd = Osd::new(host, W, H).expect("the screens start");
+    let mut osd = Osd::new(host, W, H, Rotate::None).expect("the screens start");
     tick(&mut osd); // the first tick: everything pushed, no ring
     osd
 }
@@ -258,6 +276,35 @@ fn a_ringed_row_that_goes_away_puts_the_ring_back_on_the_first_row() {
     assert_eq!(ring(&osd), "");
     tick(&mut osd);
     assert_eq!(ring(&osd), "resume");
+}
+
+#[test]
+fn a_denser_panel_has_the_screens_larger_and_its_touch_follows() {
+    // 1280 x 720: the screens at 1.5, laid out in 853 x 480.
+    WIDTH.set(1280);
+    let mut osd = Osd::new(TestHost::new(), 1280, 720, Rotate::None).expect("the screens start");
+    tick(&mut osd);
+    let panel = osd.ui.global::<Screen<'_>>();
+    assert!((panel.get_width() - 1280.0 / 1.5).abs() < 0.01);
+    assert_eq!(panel.get_height(), 480.0);
+    assert!(!panel.get_wide());
+    // A window over video in the panel's pixels: the volume bar, 360 x 56
+    // in the pages' bar, is 540 x 84.
+    osd.host_mut().volume_gen += 1;
+    let bar = osd.over_video().expect("the bar");
+    assert_eq!((bar.y, bar.width, bar.height), (0, 540, 84));
+    advance(&mut osd, VOLUME_BAR_MS + 1);
+    // Home's Settings tile, the bottom right, is at the panel's (900, 560).
+    osd.pointer(900, 560, true);
+    tick(&mut osd);
+    osd.pointer(900, 560, false);
+    tick(&mut osd);
+    assert_eq!(screen(&osd), SETTINGS);
+    // Back, 48 x 56 at the bar's left, is 72 x 84: (60, 70) is on it.
+    osd.pointer(60, 70, true);
+    osd.pointer(60, 70, false);
+    tick(&mut osd);
+    assert_eq!(screen(&osd), HOME);
 }
 
 #[test]
@@ -682,7 +729,7 @@ fn a_held_backspace_deletes_only_when_pressed_in_the_editor() {
 
 #[test]
 fn the_first_tick_pushes_the_whole_frame_and_an_unchanged_tick_nothing() {
-    let mut osd = Osd::new(TestHost::new(), W, H).expect("the screens start");
+    let mut osd = Osd::new(TestHost::new(), W, H, Rotate::None).expect("the screens start");
     let mut sink = Sink::default();
     assert!(osd.tick(false, &mut sink));
     assert_eq!(sink.0, vec![(0, H)]);
@@ -701,6 +748,105 @@ fn the_first_tick_pushes_the_whole_frame_and_an_unchanged_tick_nothing() {
         "Alex's iPhone plugged in"
     );
     assert!(!osd.tick(false, &mut sink));
+}
+
+#[test]
+fn the_frame_rests_while_video_covers_the_panel_and_comes_back_whole() {
+    let mut osd = osd(TestHost::new());
+    let frame = (W * H * 2) as usize;
+    assert_eq!(osd.frame_bytes(), frame);
+    // The phone's picture has the panel and nothing of ours is over it.
+    let mut sink = Sink::default();
+    assert!(!osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    // What changes meanwhile is not drawn, and nothing is pushed.
+    osd.host_mut().status = "phone".into();
+    advance(&mut osd, 60_000);
+    assert!(!osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    assert!(sink.0.is_empty());
+    // The volume bar over the picture: the frame is back for it, drawn
+    // whole, so the bar's window shows all of the bar.
+    osd.host_mut().volume_gen += 1;
+    let bar = osd.over_video().expect("the bar");
+    assert!(osd.tick(true, &mut sink));
+    assert_eq!(osd.frame_bytes(), frame);
+    assert_eq!(sink.0, vec![(0, H)]);
+    let at = |osd: &Osd<TestHost>, x: u32, y: u32| osd.buffer[(y * W + x) as usize];
+    let inside = at(&osd, bar.x + bar.width / 2, bar.y + 4);
+    assert_ne!(inside, Rgb565Pixel::default(), "the bar is drawn");
+    // While it is up the frame stays, and only what changes is drawn.
+    sink.0.clear();
+    osd.host_mut().volume_level = 70;
+    osd.host_mut().volume_gen += 1;
+    osd.tick(true, &mut sink);
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), frame);
+    sink.0.clear();
+    osd.host_mut().volume_level = 80;
+    osd.host_mut().volume_gen += 1;
+    assert!(osd.tick(true, &mut sink));
+    assert!(!sink.0.is_empty());
+    // (Home's Settings tile under it says the volume too: drawn, never
+    // shown over the picture.)
+    assert!(
+        sink.0
+            .iter()
+            .any(|&(y0, y1)| y0 >= bar.y && y1 <= bar.y + bar.height),
+        "{:?}",
+        sink.0
+    );
+    // The bar gone: it rests again.
+    advance(&mut osd, VOLUME_BAR_MS + 1);
+    assert_eq!(osd.over_video(), None);
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), 0);
+    // The screens back: the whole frame, drawn anew, as it would have been
+    // had it never gone.
+    osd.invalidate();
+    sink.0.clear();
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), frame);
+    assert_eq!(sink.0, vec![(0, H)]);
+    let back = osd.buffer.clone();
+    let mut kept = self::osd(TestHost::new());
+    kept.host_mut().status = "phone".into();
+    kept.host_mut().volume_level = 80;
+    kept.host_mut().volume_gen += 3;
+    tick(&mut kept);
+    advance(&mut kept, 60_000 + VOLUME_BAR_MS + 1);
+    tick(&mut kept);
+    tick(&mut kept);
+    assert!(
+        back == kept.buffer,
+        "the frame differs from one never let go"
+    );
+    // And from there on only what changes.
+    sink.0.clear();
+    assert!(!osd.tick(false, &mut sink));
+}
+
+#[test]
+fn a_frame_there_is_no_memory_for_is_tried_again() {
+    let mut osd = osd(TestHost::new());
+    let mut sink = Sink::default();
+    osd.tick(true, &mut sink);
+    assert_eq!(osd.frame_bytes(), 0);
+    // As after a failed attempt: nothing drawn, no panic, asked again.
+    let now = osd.st.now();
+    osd.frame_retry = Some(now + FRAME_RETRY_MS);
+    osd.invalidate();
+    assert!(!osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), 0);
+    assert!(
+        osd.next_due()
+            .is_some_and(|d| d.as_millis() <= u128::from(FRAME_RETRY_MS))
+    );
+    advance(&mut osd, FRAME_RETRY_MS);
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(osd.frame_bytes(), (W * H * 2) as usize);
+    assert_eq!(sink.0, vec![(0, H)]);
+    assert_eq!(osd.frame_retry, None);
 }
 
 #[test]
@@ -730,6 +876,11 @@ fn settings_and_links_reach_the_screens_on_change() {
     assert!(b.get_link_bt());
     assert_eq!(b.get_camera_key_label().as_str(), "F12");
     assert!(b.get_camera_fastswitch());
+    // Enter, set by mistake, is no camera key: it moves around the screens.
+    osd.host_mut().settings.camera.key = 28;
+    tick(&mut osd);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_camera_key_label().as_str(), "None");
     assert_eq!(b.get_fps_label().as_str(), "30 fps");
     assert_eq!(b.get_night_label().as_str(), "Auto");
     assert_eq!(b.get_volume_label().as_str(), "60%");
@@ -830,6 +981,92 @@ fn the_map_rows_switch_the_hardware_cursor_and_pick_its_size() {
 }
 
 #[test]
+fn the_resolution_row_offers_what_the_decoder_takes() {
+    // A decoder to 720p, the setting beyond it: 720p shown as in force,
+    // 1080p not offered.
+    let mut host = TestHost::new();
+    host.android_tiers = 2;
+    host.settings.android_auto.resolution = 3;
+    let mut osd = osd(host);
+    goto(&mut osd, VIDEO);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(
+        (b.get_resolution_choice(), b.get_resolution_tiers()),
+        (2, 2)
+    );
+    assert_eq!(
+        round(&mut osd),
+        ["back", "night", "ui-size", "fps", "resolution", "dpi"]
+    );
+    pick_press(&mut osd, 21);
+    assert_eq!(pick(&osd), (21, 2));
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(pick(&osd), (21, 2));
+    // Taking the one shown writes what is in force.
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.resolution"),
+        Some(&toml::Value::Integer(2))
+    );
+    // Auto on a wide panel, which the decoder holds to 720p.
+    let mut host = TestHost::new();
+    host.android_tiers = 2;
+    host.android_auto_tier = 3;
+    let osd = self::osd(host);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_resolution_choice(), 0);
+    assert_eq!(b.get_resolution_detail().as_str(), "Auto: 720p");
+    // One size only: nothing to choose, no row.
+    let mut host = TestHost::new();
+    host.android_tiers = 1;
+    let mut osd = self::osd(host);
+    goto(&mut osd, VIDEO);
+    assert_eq!(round(&mut osd), ["back", "night", "ui-size", "fps", "dpi"]);
+}
+
+#[test]
+fn the_density_row_offers_auto_and_four_densities() {
+    let mut osd = osd(TestHost::new());
+    goto(&mut osd, VIDEO);
+    // Auto as shipped, and the row says what it comes to on this panel.
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_dpi_choice(), 0);
+    assert_eq!(b.get_dpi_detail().as_str(), "Auto: 134 dpi");
+    // A tap on 160 takes it.
+    b.invoke_pick_press(22);
+    b.invoke_pick_option(2);
+    tick(&mut osd);
+    assert_eq!(
+        osd.host().persisted("android-auto.dpi"),
+        Some(&toml::Value::Integer(160))
+    );
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_dpi_choice(), 2);
+    assert_eq!(b.get_dpi_detail().as_str(), "");
+    // By the knob: it starts on the one in force and stops at the ends.
+    pick_press(&mut osd, 22);
+    assert_eq!(pick(&osd), (22, 2));
+    for _ in 0..6 {
+        press(&mut osd, OsdKey::Next);
+    }
+    assert_eq!(pick(&osd), (22, 4));
+    for _ in 0..6 {
+        press(&mut osd, OsdKey::Prev);
+    }
+    assert_eq!(pick(&osd), (22, 0));
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.dpi"),
+        Some(&toml::Value::Integer(0))
+    );
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_dpi_choice(), 0);
+    // The nearest option for a density a file names between two.
+    assert_eq!(super::pick::dpi_index(135), 1);
+    assert_eq!(super::pick::dpi_index(185), 3);
+    assert_eq!(super::pick::dpi_index(400), 4);
+}
+
+#[test]
 fn the_video_rows_cycle_the_frame_rate_and_the_fast_switch() {
     let mut osd = osd(with_camera());
     goto(&mut osd, VIDEO);
@@ -858,6 +1095,50 @@ fn the_video_rows_cycle_the_frame_rate_and_the_fast_switch() {
         Some(&toml::Value::Integer(30))
     );
     assert_eq!(osd.ui.global::<Bridge<'_>>().get_fps_choice(), 0);
+    // The resolution the same way. Auto as shipped, and the row says
+    // which size that is here; a tap on 1080p takes it.
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(
+        (b.get_resolution_choice(), b.get_resolution_tiers()),
+        (0, 3)
+    );
+    assert_eq!(b.get_resolution_detail().as_str(), "Auto: 480p");
+    b.invoke_pick_press(21);
+    b.invoke_pick_option(3);
+    tick(&mut osd);
+    assert_eq!(
+        osd.host().persisted("android-auto.resolution"),
+        Some(&toml::Value::Integer(3))
+    );
+    assert_eq!(pick(&osd).0, 0);
+    let b = osd.ui.global::<Bridge<'_>>();
+    assert_eq!(b.get_resolution_choice(), 3);
+    assert_eq!(b.get_resolution_detail().as_str(), "");
+    // By the knob: it starts on the one in force and stops at the ends.
+    pick_press(&mut osd, 21);
+    assert_eq!(pick(&osd), (21, 3));
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(pick(&osd), (21, 3));
+    press(&mut osd, OsdKey::Prev);
+    assert_eq!(pick(&osd), (21, 2));
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.resolution"),
+        Some(&toml::Value::Integer(2))
+    );
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 2);
+    // Back to Auto, the first.
+    pick_press(&mut osd, 21);
+    for _ in 0..4 {
+        press(&mut osd, OsdKey::Prev);
+    }
+    assert_eq!(pick(&osd), (21, 0));
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(
+        osd.host().persisted("android-auto.resolution"),
+        Some(&toml::Value::Integer(0))
+    );
+    assert_eq!(osd.ui.global::<Bridge<'_>>().get_resolution_choice(), 0);
     osd.ui
         .global::<Bridge<'_>>()
         .invoke_camera_fastswitch_toggle();
@@ -910,10 +1191,10 @@ fn the_volume_bar_shows_for_two_seconds_after_a_change() {
     assert_eq!(
         bar,
         Rect {
-            x: 160,
-            y: 392,
-            width: 480,
-            height: 64
+            x: 180,
+            y: 0,
+            width: 360,
+            height: 56
         }
     );
     tick(&mut osd);
@@ -1154,7 +1435,20 @@ fn the_device_screen_follows_its_device() {
         .invoke_bt_connect("/a".into(), true);
     tick(&mut osd);
     assert!(osd.host().has(&Call::BtConnect("/a".into(), true)));
+    // Forget is asked first, Cancel keeps it.
     osd.ui.global::<Bridge<'_>>().invoke_bt_forget("/a".into());
+    tick(&mut osd);
+    assert!(!osd.host().has(&Call::BtForget("/a".into())));
+    assert_eq!(
+        osd.ui.global::<Bridge<'_>>().get_prompt_title().as_str(),
+        "Forget Keyboard?"
+    );
+    osd.ui.global::<Bridge<'_>>().invoke_prompt_cancel();
+    tick(&mut osd);
+    assert!(!osd.host().has(&Call::BtForget("/a".into())));
+    osd.ui.global::<Bridge<'_>>().invoke_bt_forget("/a".into());
+    tick(&mut osd);
+    osd.ui.global::<Bridge<'_>>().invoke_prompt_accept();
     tick(&mut osd);
     assert!(osd.host().has(&Call::BtForget("/a".into())));
     assert_eq!(screen(&osd), BLUETOOTH);
@@ -2451,6 +2745,12 @@ fn the_home_tiles_follow_the_session_and_what_plays() {
     };
     // No phone: Connect (wide), Phones, Map, Settings.
     assert_eq!(stops(&mut osd), ["connect", "phones", "map", "settings"]);
+    // A display that cannot show the map does not offer it.
+    osd.host_mut().map_offered = false;
+    tick(&mut osd);
+    assert_eq!(stops(&mut osd), ["connect", "phones", "settings"]);
+    osd.host_mut().map_offered = true;
+    tick(&mut osd);
     assert_eq!(
         prop!(osd, get_bt_name),
         "LEHU",
@@ -3008,7 +3308,7 @@ fn guiding_the_map_bar_shows_the_next_turn_and_grows() {
     assert_eq!(prop!(osd, get_map_eta_note), "3.6 km");
     // One window over the map still: the taller bar.
     let bar = osd.over_video().expect("the bar's window");
-    assert_eq!((bar.x, bar.y, bar.width, bar.height), (0, 396, 800, 84));
+    assert_eq!((bar.x, bar.y, bar.width, bar.height), (0, 340, 800, 140));
     // Guidance over: the bar as it was.
     osd.host_mut().map_guide = None;
     tick(&mut osd);
@@ -3052,6 +3352,61 @@ fn dest_rows(osd: &Osd<TestHost>, top: bool) -> Vec<String> {
         b.get_dest_rows()
     };
     model.iter().map(|r| r.name.to_string()).collect()
+}
+
+#[test]
+fn go_to_lights_only_the_letters_that_still_find_something() {
+    let mut host = with_names();
+    // Only g and k lead anywhere.
+    host.map_letters = Some(1 << (b'g' - b'a') | 1 << (b'k' - b'a'));
+    let mut osd = osd(host);
+    goto(&mut osd, MAP);
+    br(&osd).invoke_map_menu(true);
+    tick(&mut osd);
+    br(&osd).invoke_map_menu_pick(2);
+    tick(&mut osd);
+    assert!(br(&osd).get_dest_typing());
+    let off = |row: slint::ModelRc<bool>| -> String {
+        row.iter().map(|f| if f { '.' } else { '#' }).collect()
+    };
+    assert_eq!(off(br(&osd).get_dest_off1()), "..........");
+    assert_eq!(off(br(&osd).get_dest_off2()), "....#..#.");
+    assert_eq!(off(br(&osd).get_dest_off3()), ".......");
+    // A faint letter is not typed, tapped or on a keyboard, in either case.
+    br(&osd).invoke_osk_key("x".into());
+    tick(&mut osd);
+    typed(&mut osd, 'Q');
+    assert_eq!(prop!(osd, get_dest_query), "");
+    assert!(
+        !osd.host()
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::MapSearch(q) if !q.is_empty()))
+    );
+    // The knob's ring passes over them: g, then k.
+    let osk = |osd: &Osd<TestHost>| {
+        let k = osd.ui.global::<crate::Osk<'_>>();
+        (k.get_row(), k.get_col())
+    };
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(osk(&osd), (2, 4));
+    press(&mut osd, OsdKey::Next);
+    assert_eq!(osk(&osd), (2, 7));
+    press(&mut osd, OsdKey::Prev);
+    assert_eq!(osk(&osd), (2, 4));
+    // A lit one is, and the next search says anew what is lit.
+    osd.host_mut().map_letters = None;
+    br(&osd).invoke_osk_key("G".into());
+    tick(&mut osd);
+    assert_eq!(prop!(osd, get_dest_query), "G");
+    assert_eq!(off(br(&osd).get_dest_off2()), "#########");
+    // Digits and symbols are never faint.
+    osd.host_mut().map_letters = Some(0);
+    br(&osd).invoke_osk_key("a".into());
+    tick(&mut osd);
+    br(&osd).invoke_osk_key("5".into());
+    tick(&mut osd);
+    assert_eq!(prop!(osd, get_dest_query), "Ga5");
 }
 
 #[test]
@@ -3607,7 +3962,8 @@ fn the_menu_has_my_position_and_stop_while_they_apply() {
     assert!(br(&osd).get_map_away(), "the bar's Me key");
     press(&mut osd, OsdKey::Ok);
     assert_eq!(ring(&osd), "menu-me");
-    press(&mut osd, OsdKey::Next);
+    // Stop route last, away from My position.
+    press(&mut osd, OsdKey::Prev);
     assert_eq!(ring(&osd), "menu-stop");
     press(&mut osd, OsdKey::Ok);
     assert!(osd.host().has(&Call::MapEndRoute));
@@ -3726,8 +4082,8 @@ fn route_chooses_fastest_or_shortest_and_motorways_and_finds_ours_anew() {
     goto(&mut osd, MAP);
     assert_eq!(prop!(osd, get_map_route), "Fastest");
     press(&mut osd, OsdKey::Ok);
-    assert_eq!(ring(&osd), "menu-stop");
-    for _ in 0..4 {
+    assert_eq!(ring(&osd), "menu-goto");
+    for _ in 0..3 {
         press(&mut osd, OsdKey::Next);
     }
     assert_eq!(ring(&osd), "menu-route");
@@ -3868,7 +4224,7 @@ fn speed_cameras_are_switched_in_route_and_shown_ahead_on_the_bar() {
 }
 
 #[test]
-fn seven_menu_rows_fit_above_the_bar() {
+fn seven_menu_rows_fit_above_the_keys() {
     let mut osd = osd(with_names());
     osd.host_mut().map_on_route = true;
     osd.host_mut().map_away = true;
@@ -3883,10 +4239,11 @@ fn seven_menu_rows_fit_above_the_bar() {
     let bar = osd.ui.global::<MapBar<'_>>();
     assert_eq!(menu.get_rows(), 7);
     let rows = 7.0 * menu.get_row_h() + 6.0 * menu.get_spacing() + 2.0 * bar.get_pad();
+    // Down to the keys: the menu's column hides the turn's row under it.
     assert!(
-        rows <= bar.get_y(),
-        "{rows} over the bar at {}",
-        bar.get_y()
+        rows <= bar.get_keys_y(),
+        "{rows} over the keys at {}",
+        bar.get_keys_y()
     );
     assert!(menu.get_row_h() >= 50.0, "still a finger's height");
     // Fewer: as tall as they were.
@@ -4042,4 +4399,352 @@ fn the_map_voice_steps_through_the_voices_on_the_card() {
     assert_eq!(prop!(osd, get_voice_label), "Not installed");
     pick_press(&mut osd, 18);
     assert_eq!(pick(&osd).0, 0);
+}
+
+// ── a wide panel ─────────────────────────────────────────────────────────
+
+/// The screens on a 1600 x 600 panel.
+fn wide_osd(host: TestHost) -> Osd<TestHost> {
+    WIDTH.set(1600);
+    let mut osd = Osd::new(host, 1600, 600, Rotate::None).expect("the screens start");
+    tick(&mut osd);
+    osd
+}
+
+/// The ring's stops, the knob turned once round: from the back key, or
+/// Home's first tile, where the round has one.
+fn round(osd: &mut Osd<TestHost>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        press(osd, OsdKey::Next);
+        let at = ring(osd);
+        if seen.contains(&at) {
+            break;
+        }
+        seen.push(at);
+    }
+    let first = seen
+        .iter()
+        .position(|s| s == "back" || s == "resume" || s == "connect")
+        .unwrap_or(0);
+    seen.rotate_left(first);
+    seen
+}
+
+/// The knob turned until the ring is on `row`.
+fn turn_to(osd: &mut Osd<TestHost>, row: &str) {
+    for _ in 0..16 {
+        if ring(osd) == row {
+            return;
+        }
+        press(osd, OsdKey::Next);
+    }
+    panic!("no {row} for the ring, which is on {}", ring(osd));
+}
+
+#[test]
+fn the_screens_are_drawn_as_large_as_the_panel_fits() {
+    use lehu_core::settings::UiSize;
+    for (w, h, scale) in [
+        (800, 480, 1.0),
+        (1024, 600, 1.25),
+        (1024, 768, 1.25),
+        (1280, 720, 1.5),
+        (1366, 768, 1.5),
+        (1600, 600, 1.0),
+        (1920, 720, 1.25),
+        (480, 272, 1.0),
+    ] {
+        assert_eq!(crate::scale(w, h, UiSize::Auto), scale, "{w}x{h}");
+    }
+    // A size chosen: smaller as asked, never larger than fits.
+    assert_eq!(crate::scale(1280, 720, UiSize::Normal), 1.0);
+    assert_eq!(crate::scale(1280, 720, UiSize::Large), 1.25);
+    assert_eq!(crate::scale(1024, 600, UiSize::Larger), 1.25);
+    assert_eq!(crate::scale(800, 480, UiSize::Larger), 1.0);
+    // 1920 x 720 at 1.25 is a wide panel's screens, 1536 x 576.
+    assert!(crate::wide(1920, 720, 1.25));
+    assert_eq!(crate::map_area(1920, 720, 1.25), (1370, 720));
+    assert_eq!(crate::art_size(1280, 720, 1.5), 240);
+}
+
+#[test]
+fn a_panel_is_wide_from_twelve_by_five_and_six_hundred_tall() {
+    for (w, h, wide) in [
+        (800, 480, false),
+        (720, 480, false),
+        (1280, 720, false),
+        (1920, 1080, false),
+        // Wide enough, but not the height the side panel's rows need.
+        (1280, 480, false),
+        (1439, 600, false),
+        (1440, 600, true),
+        (1600, 600, true),
+        (1920, 720, true),
+    ] {
+        assert_eq!(crate::wide(w, h, 1.0), wide, "{w}x{h}");
+    }
+    assert_eq!(crate::map_area(800, 480, 1.0), (800, 480));
+    assert_eq!(crate::map_area(1600, 600, 1.0), (1160, 600));
+    assert_eq!(crate::art_size(800, 480, 1.0), crate::ART_SIZE);
+    assert_eq!(crate::art_size(1600, 600, 1.0), crate::ART_SIZE_WIDE);
+    // A panel that is not wide has the screens as they always were.
+    let osd = osd(TestHost::new());
+    assert!(!osd.ui.global::<Screen<'_>>().get_wide());
+    let mut osd = wide_osd(TestHost::new());
+    assert!(osd.ui.global::<Screen<'_>>().get_wide());
+    // The whole frame is the panel's.
+    let mut sink = Sink::default();
+    osd.invalidate();
+    assert!(osd.tick(false, &mut sink));
+    assert_eq!(sink.0, [(0, 600)]);
+}
+
+#[test]
+fn the_wide_home_walks_its_tiles_as_they_are_read() {
+    let mut osd = wide_osd(TestHost::new());
+    // No phone: Connect at the left, Map large beside it, Phones over
+    // Settings at the right.
+    assert_eq!(round(&mut osd), ["connect", "map", "phones", "settings"]);
+    osd.host_mut().map_offered = false;
+    tick(&mut osd);
+    goto(&mut osd, SETTINGS);
+    goto(&mut osd, HOME);
+    assert_eq!(round(&mut osd), ["connect", "phones", "settings"]);
+    osd.host_mut().map_offered = true;
+    // A session, and something playing: the phone, what plays across the
+    // top, then Map, Phones and Settings under it.
+    {
+        let host = osd.host_mut();
+        host.status = "CarPlay: Alex's iPhone".into();
+        host.backgrounded = true;
+    }
+    playing(&mut osd);
+    goto(&mut osd, SETTINGS);
+    goto(&mut osd, HOME);
+    assert_eq!(
+        round(&mut osd),
+        ["resume", "media", "map", "phones", "settings"]
+    );
+    // The tiles open what they did: what plays, with the position on the
+    // tile already.
+    assert_ne!(prop!(osd, get_media_elapsed), "");
+    turn_to(&mut osd, "media");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), MEDIA);
+    assert_eq!(round(&mut osd), ["back", "prev", "play", "next"]);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (HOME, "media".into()));
+}
+
+#[test]
+fn wide_settings_lists_its_sections_beside_the_one_shown() {
+    let mut osd = wide_osd(with_outputs());
+    goto(&mut osd, SETTINGS);
+    // The list is Settings' own screen: the ring walks the sections.
+    assert_eq!(
+        round(&mut osd),
+        ["back", "connection", "audio", "video", "map", "system"]
+    );
+    turn_to(&mut osd, "audio");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!((screen(&osd), ring(&osd)), (AUDIO, "back".into()));
+    // Beside a section the list is for touch: the ring walks the
+    // section's rows only, two by two as they are read.
+    assert_eq!(
+        round(&mut osd),
+        [
+            "back",
+            "volume",
+            "music",
+            "navigation",
+            "alerts",
+            "calls",
+            "buffer",
+            "output"
+        ]
+    );
+    // A row is picked as on any panel.
+    turn_to(&mut osd, "volume");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(pick(&osd).0, 4);
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(pick(&osd).0, 0);
+    // Back: the list, the ring on the section left.
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "audio".into()));
+    // A tap on another section beside the one shown goes straight to it,
+    // and Back then finds the ring on that one.
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), AUDIO);
+    goto(&mut osd, VIDEO);
+    assert_eq!(
+        round(&mut osd),
+        ["back", "night", "ui-size", "fps", "resolution", "dpi"]
+    );
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "video".into()));
+    // From one section to another, the knob starts on the back key and
+    // reaches the rows in turn.
+    goto(&mut osd, AUDIO);
+    goto(&mut osd, SYSTEM);
+    assert_eq!(ring(&osd), "back");
+    let stops = round(&mut osd);
+    assert_eq!(stops.first().map(String::as_str), Some("back"));
+    assert!(stops.iter().any(|s| s == "power"), "{stops:?}");
+    turn_to(&mut osd, "power");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!((screen(&osd), pick(&osd).0), (SYSTEM, 3));
+    press(&mut osd, OsdKey::Back);
+    // The pages under a section are whole pages, and go back to it.
+    goto(&mut osd, CONNECTION);
+    assert_eq!(round(&mut osd), ["back", "phones", "wireless"]);
+    turn_to(&mut osd, "wireless");
+    press(&mut osd, OsdKey::Ok);
+    assert_eq!(screen(&osd), WIRELESS);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (CONNECTION, "wireless".into()));
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "connection".into()));
+}
+
+#[test]
+fn on_a_narrow_panel_a_section_left_for_another_keeps_the_row_that_opened_it() {
+    // Only a wide panel has the list to tap beside a section.
+    let mut osd = osd(TestHost::new());
+    goto(&mut osd, SETTINGS);
+    turn_to(&mut osd, "audio");
+    press(&mut osd, OsdKey::Ok);
+    goto(&mut osd, VIDEO);
+    press(&mut osd, OsdKey::Back);
+    assert_eq!((screen(&osd), ring(&osd)), (SETTINGS, "audio".into()));
+}
+
+#[test]
+fn the_wide_map_has_its_bar_as_the_side_panel() {
+    let mut osd = wide_osd(with_names());
+    goto(&mut osd, MAP);
+    // The window over the map: the side panel, where the map's part of
+    // the panel ends.
+    let side = (1160, 0, 440, 600);
+    assert_eq!(window(&osd), side);
+    assert_eq!(crate::map_area(1600, 600, 1.0).0, side.0);
+    assert_eq!(crate::SIDE_PANEL, side.2);
+    // Guiding, it is as it was: the turn has its room already.
+    osd.host_mut().map_on_route = true;
+    osd.host_mut().map_away = true;
+    osd.host_mut().map_guide = Some(our_card(
+        crate::host::NavArrow::Right,
+        crate::host::NavArrow::Left,
+    ));
+    tick(&mut osd);
+    assert!(br(&osd).get_map_guiding());
+    assert_eq!(window(&osd), side);
+    // The menu opens in it, its seven rows over the keys.
+    press(&mut osd, OsdKey::Ok);
+    assert!(br(&osd).get_map_menu_open());
+    assert_eq!(window(&osd), side);
+    let menu = osd.ui.global::<MapMenu<'_>>();
+    let bar = osd.ui.global::<MapBar<'_>>();
+    assert_eq!(menu.get_rows(), 7);
+    assert!(menu.get_row_h() >= 50.0, "a finger's height");
+    let rows = 7.0 * menu.get_row_h() + 6.0 * menu.get_spacing() + 2.0 * bar.get_pad();
+    assert!(rows <= bar.get_keys_y(), "{rows} over the keys");
+    assert_eq!(
+        round(&mut osd),
+        [
+            "menu-goto",
+            "menu-home",
+            "menu-work",
+            "menu-route",
+            "menu-voice",
+            "menu-stop",
+            "menu-me"
+        ]
+    );
+    press(&mut osd, OsdKey::Back);
+    assert!(!br(&osd).get_map_menu_open());
+    // The volume bar shows inside the panel: the window stays, and the
+    // map beside it is never left without its side.
+    osd.host_mut().volume_gen += 1;
+    assert_eq!(window(&osd), side);
+    osd.tick(true, &mut Sink::default());
+    assert!(br(&osd).get_volume_bar());
+    let bar = osd.ui.global::<VolumeBar<'_>>();
+    assert!(bar.get_x() >= 1160.0 && bar.get_x() + bar.get_width() <= 1600.0);
+    assert!(bar.get_y() + bar.get_height() <= 600.0);
+    assert_eq!(window(&osd), side);
+}
+
+#[test]
+fn the_wide_card_is_a_side_panel_and_the_band_over_the_camera() {
+    let mut osd = wide_osd(with_camera());
+    guiding(&mut osd);
+    tick(&mut osd);
+    assert!(card(&osd));
+    // On the screens: the side panel, full height.
+    let card_box = |osd: &Osd<TestHost>| {
+        let b = osd.ui.global::<NavCardBox<'_>>();
+        (b.get_x(), b.get_y(), b.get_width(), b.get_height())
+    };
+    assert_eq!(card_box(&osd), (1160.0, 0.0, 440.0, 600.0));
+    // Over the camera's picture: the band, as on any panel, after the
+    // column.
+    goto(&mut osd, VIDEO);
+    goto(&mut osd, CAMERA);
+    let over = |osd: &mut Osd<TestHost>| osd.tick(true, &mut Sink::default());
+    over(&mut osd);
+    assert_eq!(osd.over_video().map(|r| r.x), Some(1600 - 180));
+    advance(&mut osd, CAMERA_PANEL_MS);
+    over(&mut osd);
+    assert!(card(&osd));
+    assert_eq!(
+        osd.over_video(),
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 88
+        })
+    );
+    // The volume bar: over the middle of the pages' bar, where only words
+    // are under it; left of the card while that has the side.
+    let mut osd = wide_osd(TestHost::new());
+    osd.host_mut().volume_gen += 1;
+    let bar = Rect {
+        x: 560,
+        y: 0,
+        width: 480,
+        height: 64,
+    };
+    assert_eq!(osd.over_video(), Some(bar));
+    guiding(&mut osd);
+    tick(&mut osd);
+    assert!(card(&osd));
+    assert_eq!(osd.over_video(), Some(Rect { x: 340, ..bar }));
+}
+
+#[test]
+fn wide_go_to_types_beside_what_it_finds() {
+    use crate::host::RouteStage;
+    let mut osd = wide_osd(with_names());
+    goto(&mut osd, MAP);
+    goto(&mut osd, DEST);
+    // Nothing recent: the keyboard, which is the remote's as on any
+    // panel -- the arrows move its ring, never a row's.
+    assert!(br(&osd).get_dest_typing());
+    press(&mut osd, OsdKey::Right);
+    assert_eq!(osk_pos(&osd), (1, 0));
+    assert_eq!(ring(&osd), "");
+    for c in "gar".chars() {
+        typed(&mut osd, c);
+    }
+    assert_eq!(prop!(osd, get_dest_query), "gar");
+    // Every match is listed beside the keyboard, a tap away: the third
+    // too, which a narrow panel shows only in the list.
+    assert_eq!(dest_rows(&osd, false).len(), 3);
+    osd.host_mut().map_stages = [RouteStage::Finding, RouteStage::Found].into();
+    br(&osd).invoke_dest_pick(2);
+    tick(&mut osd);
+    assert!(osd.host().has(&Call::MapGo(2)));
 }

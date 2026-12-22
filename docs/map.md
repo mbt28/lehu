@@ -448,9 +448,13 @@ only over towns.
 | `hungary` | 8-14 over the extract, 15-16 over Budapest and every city or town of 50,000 people or more |
 | `auto` | 8-14 over the extract, 15-16 round every place tagged city or town with 50,000 people or more |
 
-Luxembourg takes about three and a half minutes on two cores and makes
-33.8 MB: the tiles 26.3 MB (4,289 tiles), the names 0.3 MB, the road data
-7.2 MB.
+Luxembourg takes about five minutes on three cores and makes
+86.8 MB: the day tiles 45.5 MB (4,289 tiles), the night tiles 30.3 MB,
+the names 0.3 MB, the road and place data 10.6 MB. The tiles are JPEGs of quality 92 (`--quality`): at
+80 they are 26.3 MB, and the roads and lines get a blotchy fringe, wrong
+by more than 16 levels in 14 % of a city tile's pixels against 1.5 % at
+92. The head unit decodes either in the same time (1.5 ms a tile on a
+D1s).
 
 `scripts/map-tiles.py` can also be run alone. It writes
 `<out>/<z>/<x>/<y>.jpg` (256 x 256 baseline JPEGs) and `<out>/map.toml`;
@@ -463,8 +467,11 @@ The tiles are drawn by the script, never fetched from OpenStreetMap's tile
 servers: their usage policy forbids offline use. The drawing is plain:
 land use, water, buildings, roads and railways, with the names of streets
 and places in LEHU's own font. At night (Settings, Night) the map is dark
-with light names, made on the head unit from the day tiles: there is no
-second set to build or copy ([below](#night-from-the-day-tiles)).
+with light names: the same tiles drawn again in the night's colours, a
+second pack in the region's folder (`tiles-night.pmtiles`). A region
+built without it (`map-region.py --no-night`) is half the size, and its
+night map is made on the head unit from the day tiles
+([below](#night-from-the-day-tiles)), which shows in the roads' edges.
 
 ## Names
 
@@ -507,6 +514,7 @@ scripts here.
   map.toml             the region: name, zooms, area, data version, OSM date,
                        preset, the size and sha256 of each file
   tiles.pmtiles        the tiles (PMTiles v3, JPEG, nothing compressed)
+  tiles-night.pmtiles  the same tiles in the night's colours
   labels.pack          the names LEHU draws (an index and the blocks)
   roads.bin            the road network
   cameras.bin          the speed cameras, for that roads.bin
@@ -519,14 +527,14 @@ What navigation needs, and where it comes from, for Luxembourg:
 
 | Data | Used for | Made by | On the card | Size |
 |---|---|---|---|---|
-| Map tiles | the map | `scripts/map-tiles.py` (via `map-region.py`) | `tiles.pmtiles` | 26.3 MB (z8-14, z15-16 over the city) |
+| Map tiles | the map | `scripts/map-tiles.py` (via `map-region.py`) | `tiles.pmtiles` | 45.5 MB (z8-14, z15-16 over the city) |
 | Names | street and place names LEHU draws | `map-tiles.py --labels data` | `labels.pack` | 0.3 MB |
 | Road network | routing, turns, speed limits, motorways | `scripts/map-graph.py` | `roads.bin` | 7.0 MB |
 | Places | Go to's search, house numbers; fuel, parking, charging | `scripts/map-graph.py` | `places.bin` | 0.5 MB |
 | Speed cameras | the camera warning | `scripts/map-graph.py` | `cameras.bin`, tied to its roads.bin | 1 kB, 39 cameras |
 | Voice clips | spoken prompts | `scripts/voice-clips.py` (Piper) | `/maps/voice/<voice>/*.wav` | 2.8 MB a voice |
 | Region description | versions, checks, where to open | `scripts/map-region.py` | `map.toml` | 1 KB |
-| Night tiles | the map at night | made on the head unit from the day tiles | none | 0 |
+| Night tiles | the map at night | `scripts/map-tiles.py --night` (via `map-region.py`) | `tiles-night.pmtiles` | 30.3 MB |
 | Test drive | a fake position on the bench | `scripts/route-gpx.py` | anywhere, `map.fake-track` | 33 KB |
 | Source extract | the PC tools' input only | Geofabrik `.osm.pbf` | never | 48 MB |
 
@@ -651,6 +659,80 @@ for half a minute or is shown north up. While it turns, the SD
 card is not read: the tiles are kept decoded, 96 of them, and the card is
 read only for a tile that is not among them.
 
+All of that is memory the map holds while it is open: three north-up
+canvases and three heading-up frames in video memory, and up to 144
+buffers of tiles (96 decoded, 40 swapped, 8 spare) of 96 KiB each. For
+the 1160 x 600 the map has on a 1600 x 600 panel that is 10.7 MiB of
+pictures and 13.5 MiB of tiles, which a head unit with 64 MB has and one
+with 48 MB has not. `map.small-memory = true`, set in such a unit's image,
+has the map hold less, and show the same pictures:
+
+- One set of pictures at a time: the canvases while the map is north up,
+  the frames while it is heading up. When that changes (a drive starts or
+  ends, the map is dragged) the other set is made, the picture on the
+  panel stays until the first of the new set has replaced it, and the old
+  set is freed a tenth of a second later; for that moment both are held.
+  If the frames cannot be had the map stays north up, and if the canvases
+  cannot be had back it is shown north up on the frames (with its point
+  low on the panel, as heading up); either is tried again every five
+  seconds.
+- As many tiles as one picture wants, worked out from the panel. North
+  up: a canvas's tiles (6 x 4 there), the tiles a zoom and two zooms out
+  they are enlarged from past the set's last zoom (12 and 6), and 8 ahead:
+  50. Heading up: a frame's at 45 degrees, where it lies on the most (7 x
+  7), those they are enlarged from (16 and 9) and 8 ahead: 82, the swapped
+  tiles counted among them. While a frame's tiles are gathered none of
+  its own makes way for another, so one frame may hold more than the
+  limit (turned from swapped tiles near 45 degrees it wants 98) and the
+  next lets them go.
+- 8 tiles decoded ahead along the route for each tile the drive enters,
+  where there is room for 32, and 2 spare buffers for 8.
+
+| On a map of 1160 x 600 | Pictures | Tiles | Together |
+|---|---|---|---|
+| As it is, either way up | 10.7 MiB | 13.5 MiB | 24.2 MiB |
+| Small memory, north up | 6.8 MiB | 4.9 MiB | 11.6 MiB |
+| Small memory, heading up | 4.0 MiB | 7.9 MiB | 11.9 MiB |
+| Small memory, changing (0.1 to 0.3 s) | 10.7 MiB | 7.9 MiB | 18.6 MiB |
+
+The price is tiles read and decoded again sooner: a tile that is still
+among 96 is not always among 82. `mapbench --small-memory` (below) shows
+the same drive both ways, with the tiles decoded and the most memory
+held. The log says what the map may take when it opens and each time the
+set changes ("map: small memory, heading up: 3 frames 1224x760, ...").
+
+On a panel mounted on its side (`display.rotate`, 90 or 270) the display
+cannot turn the map either, so the map draws itself turned, as the
+screens do: its canvases are buffers the panel's way round (the 1160 x 600
+the map has on a 1600 x 600 layout is a buffer 600 wide and 1160 tall),
+and every picture is made in them as it lies, in the one pass that makes
+it anyway. Nothing is drawn upright first and turned after, and no frame
+costs a copy more than on a panel the right way up:
+
+- The tiles are kept turned a quarter, each turned once when it is
+  decoded (the cost of swapping one; from the video engine's cached
+  buffer it is the copy out, made turned). A north-up canvas is then
+  composed from them as on any panel, a row of a tile a copy.
+- A heading-up frame's rows are the buffer's: a step along one is a
+  step up or down to the user, and the tiles are sampled along that. So
+  the quarter turn is not a second pass but a different angle of the one
+  pass, and against the kept tiles it is the same angle as on an upright
+  panel: north up to the user runs along the kept tiles' rows (the quick
+  case), east or west up is turned from the swapped ones.
+- The route, the names, the speed cameras' signs and the marker are
+  drawn after the tiles where they lie in the buffer and which way round:
+  their places, their ways and their clip put there, then drawn along the
+  buffer's own rows. A name is laid out upright once, as ever, and stamped
+  along its way, which on a turned panel is a quarter further round.
+- The display is given the window as the user sees it and finds it in
+  the buffer and on the panel; a marker on the sprite or cursor plane is
+  drawn turned when it is made and placed the same way.
+
+The turned picture is the upright one, turned, sample for sample: the
+tiles, the names, the signs and the marker to the last byte. The route
+line alone can differ by a pixel on its outline (it is filled a buffer
+row at a time, and the rows run the other way across it).
+
 Settings > Map > While turning (`map.turning`) trades the look of the
 frames of a turn for their pace; a whole frame follows as soon as the
 turning stops. Measured turning by itself at 20 to 40 degrees a second:
@@ -691,9 +773,18 @@ halo.
 
 The canvas is NV12, the video plane's own format, so the display does
 the colour conversion. Tiles are decoded by the video engine when the
-kernel's cedrus driver has JPEG support, then copied out of its tiled
-layout; a cold tile costs about 3.5 ms on the F1C200s all told, from the
-card to the canvas. A tile's buffer is reused from one let go rather than
+kernel's cedrus driver has JPEG support. The picture comes back as NV12
+in whichever layout the engine writes: in 32 x 32 tiles on the F1C200s,
+untiled as it is copied out, or in plain rows on the F133 (rows a
+multiple of 16 bytes apart, the chroma after as many rows), taken as
+they are. A picture in rows has its buffer asked for as cached memory
+(`V4L2_MEMORY_FLAG_NON_COHERENT`); where the kernel grants that (the
+F133: a tile is read in 0.13 ms instead of 2) the picture is read where
+it lies. Where it does not, and on the F1C200s, whose buffer is uncached,
+the picture is copied out whole first. Either way the
+JPEG's full-range levels are left as they are when the video plane has
+`COLOR_RANGE`, and mapped to the limited range otherwise. A cold tile
+costs about 3.5 ms on the F1C200s all told, from the card to the canvas. A tile's buffer is reused from one let go rather than
 allocated anew, and while nothing is to be shown, the tiles the drive
 will want next are decoded ahead (the route for the next 1.5 km at the
 zoom shown, or 800 m along the heading without a route), so a frame finds
@@ -719,17 +810,29 @@ clockwise and one back at each rate (degrees a second), and logs what
 the frames of each cost; and `LEHU_SHOT_DIR=DIR` writes what the panel
 shows, map, arrow and screens, to DIR whenever a file `take` appears there,
 which `scripts/map-shot.py` composes into a PNG (no screenshot tool reads
-the video plane). The pictures here were taken that way.
+the video plane). The pictures here were taken that way. On a panel
+mounted on its side the buffers are written as they lie, and the script
+turns the picture back: the PNG is what the user sees.
 `scripts/rotation-gpx.py` makes a drive of straights, corners, S-bends
 and a U-turn to test the turning with. The turning loop alone is timed by
 the map crate's `turn_bench` test (`LEHU_MAP_DIR=<region> cargo test -p
 lehu-map turn_bench -- --ignored --nocapture`, cross-built for the board),
 which also says what each block width would take at each angle, and
-what swapping a tile takes.
+what swapping a tile takes. Whole pictures, with the names, a route and
+the marker, upright and turned for a panel on its side, are timed with no
+display by the map crate's `mapbench` example (`mapbench REGION_DIR
+[--track DRIVE.gpx] [--turn 0,90]`), which with a track also draws the
+drive itself, a heading-up frame every 400 ms of it, and says at the end
+the tiles decoded, the most kept at once and the most memory the program
+had; `--small-memory` runs it as `map.small-memory` has the map, to hold
+the two against each other. Its `mapshots` example writes the
+same views as shots for `scripts/map-shot.py`, to hold a turned picture
+against the upright one.
 
 ## Night from the day tiles
 
-A region has only day tiles. At night each tile is turned into a night
+A region built without night tiles has only day tiles. At night each tile
+is then turned into a night
 one as it is decoded, once, before it is kept. A few tables built from
 the land's colour do it, integers only: the land becomes a dark
 blue-grey; what is lighter than the land by day (white roads) much

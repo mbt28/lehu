@@ -37,6 +37,8 @@ const RESTART_AFTER_MS: u64 = 2000;
 /// A phone's USB node may still be root's for a moment after it appears,
 /// until udev gives it to our group; given up after this.
 const USB_WAIT_MS: u64 = 5000;
+/// How often a cable whose node is not ours yet is looked at again.
+const USB_RETRY_MS: u64 = 200;
 /// The system clock is left alone within this of the phone's.
 const CLOCK_SLACK_MS: i64 = 2000;
 /// A decoder that gave up is started again at most this often.
@@ -113,7 +115,10 @@ pub struct Driver {
     waiters: Vec<Waiter>,
     display: Option<Arc<Display>>,
     low_delay: bool,
+    /// `system.realtime-priority`.
+    realtime: bool,
     fast: bool,
+    held: usize,
     active: Option<Box<dyn Session>>,
     phase: Phase,
     /// How far the active session got: a CarPlay Ultra session that met
@@ -139,6 +144,12 @@ pub struct Driver {
     carplay: Option<lehu_cp::Config>,
     /// Android Auto's configuration.
     android: lehu_aa::Config,
+    /// `display.codec` as the driver started with it: what the offer is
+    /// fitted to again when the resolution changes.
+    android_codec: lehu_core::settings::VideoCodec,
+    /// `android-auto.resolution` as chosen (0 auto), for the log: the
+    /// offer holds what came of it.
+    android_resolution: u32,
     /// When the driver started: an accessory seen in the first moments
     /// was left behind by an earlier run and is reset, not started on.
     started_at: u64,
@@ -230,6 +241,61 @@ pub struct Driver {
     held_for_update: bool,
 }
 
+/// The resolution chosen and the one applied, for the log: "auto, 1080p
+/// (1920x1080)".
+fn resolution_words(choice: u32, offer: &lehu_aa::proto::Offer) -> String {
+    let name = |tier| match tier {
+        0 => "auto",
+        1 => "480p",
+        2 => "720p",
+        _ => "1080p",
+    };
+    let (w, h) = offer.size();
+    format!(
+        "resolution {}, {} ({w}x{h})",
+        name(choice),
+        name(offer.resolution.max(1))
+    )
+}
+
+/// Says what a panel of another shape gets of Android Auto's picture.
+/// The panel's physical size as the user sees it: `display.width-mm` and
+/// `height-mm` when the image names them, else what the display reports
+/// (0, 0 when it reports none).
+pub fn panel_mm(settings: &Settings, display: &Display) -> (u32, u32) {
+    match (settings.display.width_mm, settings.display.height_mm) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => display.size_mm(),
+    }
+}
+
+/// The density in force, and with auto what it came from.
+fn density_words(offer: &lehu_aa::proto::Offer) -> String {
+    let dpi = offer.density();
+    if offer.dpi > 0 {
+        return format!("density {dpi} dpi (android-auto.dpi)");
+    }
+    let (_, _, w, h) = offer.content();
+    match offer.panel_mm.filter(|&(w, h)| w > 0 && h > 0) {
+        Some((w_mm, h_mm)) => {
+            format!("density {dpi} dpi (auto: {w}x{h} on a panel of {w_mm}x{h_mm} mm)")
+        }
+        None => format!("density {dpi} dpi (auto: the display says no physical size)"),
+    }
+}
+
+fn log_android_picture(offer: &lehu_aa::proto::Offer) {
+    let (mw, mh) = offer.margins();
+    if (mw, mh) == (0, 0) {
+        return;
+    }
+    let (w, h) = offer.size();
+    let (x, y, cw, ch) = offer.content();
+    log::info!(
+        "android auto: the panel's shape is not {w}x{h}'s: margins {mw}x{mh}, {cw}x{ch} at {x},{y} shown and touched"
+    );
+}
+
 // `ports`, `adopt`, `kind`, `phase` and `front` are the protocol starts'
 // side, which phases 4 and 5 bring; until then only the tests call them.
 #[allow(dead_code)]
@@ -241,6 +307,7 @@ impl Driver {
         audio: Arc<Audio>,
         bt: Option<Arc<lehu_bt::Manager>>,
         state_dir: PathBuf,
+        paths: lehu_core::cpu::Paths,
     ) -> Self {
         let video = Arc::new(Queue::new(VIDEO_DEPTH));
         let recycle = Arc::new(Queue::new(RECYCLE_DEPTH));
@@ -252,7 +319,7 @@ impl Driver {
             let (w, h) = display
                 .as_ref()
                 .map_or((800, 480), |d| (d.width(), d.height()));
-            let (w_mm, h_mm) = display.as_ref().map_or((0, 0), |d| d.size_mm());
+            let (w_mm, h_mm) = display.as_ref().map_or((0, 0), |d| panel_mm(settings, d));
             let mut config = lehu_cp::Config::from_settings(
                 settings,
                 lehu_video::carplay_codec(decoders, settings.display.codec),
@@ -267,7 +334,42 @@ impl Driver {
         };
         let wifi = Some(settings.wifi.clone());
         let mut android = lehu_aa::Config::from_settings(settings);
+        // The cipher by what the hardware carries, unless the settings
+        // say: the CPU's instructions, else an engine behind the kernel,
+        // else ChaCha20; and ChaCha20 where the engine's part of libssl
+        // does not load.
+        let wanted = lehu_aa::tls::Suites::choose(settings.android_auto.cipher(), paths);
+        let (suites, why) = wanted.ready();
+        if let Some(why) = why {
+            log::warn!("android auto: the kernel's AES is not used: {why}");
+        }
+        android.suites = suites;
+        log::info!(
+            "android auto: offering {} (android-auto.cipher = {:?}{}{})",
+            suites.words(),
+            settings.android_auto.cipher,
+            match settings.android_auto.force_chacha20 {
+                Some(force)
+                    if settings.android_auto.cipher == lehu_core::settings::Cipher::Auto =>
+                    format!(", force-chacha20 = {force}"),
+                _ => String::new(),
+            },
+            match lehu_aa::afalg::driver() {
+                Some(driver) if suites.engine() => format!("; cbc(aes) is {driver}"),
+                _ => String::new(),
+            }
+        );
+        // A panel of another shape than the picture's gets its middle.
+        android.offer.panel = display.as_ref().map(|d| (d.width(), d.height()));
+        android.offer.panel_mm = display.as_ref().map(|d| panel_mm(settings, d));
         android.offer.fit(decoders, settings.display.codec);
+        log::info!(
+            "android auto: {}",
+            resolution_words(settings.android_auto.resolution, &android.offer)
+        );
+        log_android_picture(&android.offer);
+        log::info!("android auto: {}", density_words(&android.offer));
+        log::info!("android auto: {}", density_words(&android.offer));
         if let Some(cp) = &carplay {
             let (w, h) = android.offer.size();
             let offered: Vec<&str> = android.offer.codecs().map(Codec::name).collect();
@@ -282,13 +384,20 @@ impl Driver {
         // A keyframe request restarts Android Auto's stream (its focus taken
         // and given back): the driver asks only when a decoder gave up.
         android.keyframe_by_focus = true;
-        let art = crate::art::ArtDecoder::new(Arc::clone(&wake));
+        // The album art at the size this panel's Media page shows it.
+        let art_size = display.as_ref().map_or(lehu_ui::ART_SIZE, |d| {
+            let scale = lehu_ui::scale(d.width(), d.height(), settings.display.ui_size);
+            lehu_ui::art_size(d.width(), d.height(), scale)
+        });
+        let art = crate::art::ArtDecoder::new(Arc::clone(&wake), art_size);
         Self {
             ports: Ports::new(Arc::clone(&wake), video, recycle),
             waiters: Vec::new(),
             display,
             low_delay: settings.decode.low_delay,
+            realtime: settings.system.realtime_priority,
             fast: settings.decode.fast,
+            held: settings.decode.held_pictures as usize,
             active: None,
             phase: Phase::Closed,
             reached: Phase::Closed,
@@ -305,6 +414,8 @@ impl Driver {
             audio,
             carplay,
             android,
+            android_codec: settings.display.codec,
+            android_resolution: settings.android_auto.resolution,
             started_at: clock::now_ms(),
             aa_hold: false,
             aa_closed_at: 0,
@@ -594,6 +705,12 @@ impl Driver {
             session.link(),
             self.phase
         );
+        if session.kind() == Kind::AndroidAuto {
+            log::info!(
+                "android auto: {}",
+                resolution_words(self.android_resolution, &self.android.offer)
+            );
+        }
         self.active = Some(session);
         self.set_status();
     }
@@ -982,11 +1099,16 @@ impl Driver {
             return;
         }
         let ap = lehu_wifi::AccessPoint::read(&wifi);
+        // Said once per outage, not every 5 s on a unit with no radio.
+        static DOWN: AtomicBool = AtomicBool::new(false);
         if !ap.valid() {
-            log::warn!("wireless: the access point is not up; trying again in 5 s");
+            if !DOWN.swap(true, Ordering::Relaxed) {
+                log::warn!("wireless: the access point is not up; trying every 5 s");
+            }
             self.restart_at = Some(clock::now_ms() + 5000);
             return;
         }
+        DOWN.store(false, Ordering::Relaxed);
         let (want_cp, want_aa) = (!has(Kind::CarPlay), !has(Kind::AndroidAuto));
         if let Some(config) = self.carplay.clone().filter(|_| want_cp) {
             let ports = self.make_ports();
@@ -1174,6 +1296,25 @@ impl Driver {
         self.idle_since = Some(now);
     }
 
+    /// The part of Android Auto's picture to show: its content area, where
+    /// the panel's shape gave the phone margins.
+    fn android_content(&self) -> Option<lehu_video::Content> {
+        let offer = &self.android.offer;
+        if self.kind() != Some(Kind::AndroidAuto) || offer.margins() == (0, 0) {
+            return None;
+        }
+        let (x, y, width, height) = offer.content();
+        Some(lehu_video::Content {
+            picture: offer.size(),
+            rect: lehu_drm::Crop {
+                x,
+                y,
+                width,
+                height,
+            },
+        })
+    }
+
     /// Android Auto's frame rate, live. The phone takes it when a session
     /// starts, so a running Android Auto session starts again on it (over
     /// its cable, or woken over Bluetooth, as Connect does); the listeners
@@ -1184,15 +1325,56 @@ impl Driver {
         }
         self.android.offer.fps = fps;
         log::info!("android auto: {fps} fps from now on");
+        self.android_offer_changed("the frame rate changed");
+    }
+
+    /// Android Auto's resolution (`android-auto.resolution`), live, lowered
+    /// to what the decoder takes; applied as the frame rate is.
+    pub fn set_android_resolution(&mut self, resolution: u32) {
+        self.android_resolution = resolution;
+        let mut offer = self.android.offer;
+        offer.resolution = resolution;
+        offer.fit(lehu_video::caps(), self.android_codec);
+        if offer == self.android.offer {
+            return;
+        }
+        self.android.offer = offer;
+        log::info!(
+            "android auto: {} from now on",
+            resolution_words(resolution, &offer)
+        );
+        log_android_picture(&offer);
+        if offer.dpi == 0 {
+            log::info!("android auto: {}", density_words(&offer));
+        }
+        self.android_offer_changed("the resolution changed");
+    }
+
+    /// Android Auto's density (`android-auto.dpi`, 0 auto), live; applied
+    /// as the frame rate is.
+    pub fn set_android_dpi(&mut self, dpi: u32) {
+        let before = self.android.offer.density();
+        self.android.offer.dpi = dpi;
+        if self.android.offer.density() == before {
+            return;
+        }
+        log::info!(
+            "android auto: {} from now on",
+            density_words(&self.android.offer)
+        );
+        self.android_offer_changed("the density changed");
+    }
+
+    fn android_offer_changed(&mut self, why: &str) {
         if self.active() && self.kind() == Some(Kind::AndroidAuto) {
             let phone = self.active_identity();
-            self.end_session("the frame rate changed");
+            self.end_session(why);
             match phone {
                 Some(id) => self.connect_device(&id),
                 None => self.restart_at = Some(clock::now_ms()),
             }
         } else if !self.active() {
-            self.end_waiters("the frame rate changed");
+            self.end_waiters(why);
             self.restart_at = Some(clock::now_ms());
         }
         self.set_status();
@@ -1446,6 +1628,10 @@ impl Driver {
                 .filter(|&t| t != 0),
             self.question.as_ref().map(|p| p.until),
             self.note.as_ref().map(|n| n.1),
+            // A waiting cable is looked at again soon: nothing else
+            // wakes the driver when udev hands its node over.
+            self.usb_wait
+                .map(|(_, until)| (now + USB_RETRY_MS).min(until)),
         ]
         .into_iter()
         .flatten()
@@ -1671,6 +1857,14 @@ impl Driver {
             fast: self.fast,
             keyframe,
             recycle: Some(Arc::clone(&self.ports.recycle)),
+            held: self.held,
+            content: self.android_content(),
+            // Each protocol's receiving thread has a priority to match.
+            priority: match self.kind() {
+                Some(Kind::AndroidAuto) => Some(lehu_aa::session::DECODE_FIFO),
+                Some(Kind::CarPlay) if self.realtime => Some(lehu_cp::av::DECODE_FIFO),
+                _ => None,
+            },
         };
         match Decoder::start(codec, display, Arc::clone(&self.ports.video), options) {
             Ok(d) => {
@@ -1952,8 +2146,16 @@ mod tests {
     fn test_driver() -> Driver {
         let wake = Arc::new(Wake::new().unwrap());
         let settings = Settings::default();
-        let audio = Arc::new(Audio::start(&settings.audio));
-        let mut d = Driver::new(wake, None, &settings, audio, None, std::env::temp_dir());
+        let audio = Arc::new(Audio::start(&settings.audio, false));
+        let mut d = Driver::new(
+            wake,
+            None,
+            &settings,
+            audio,
+            None,
+            std::env::temp_dir(),
+            lehu_core::cpu::Paths::PLAIN,
+        );
         d.registry = Registry::in_memory();
         d.wifi = None; // no listeners to start in the tests
         d.restart_at = None;
@@ -2382,6 +2584,12 @@ mod tests {
         assert_eq!(stops.load(Ordering::SeqCst), 0);
         assert!(d.active());
         assert_eq!(d.usb_wait.map(|(dev, _)| dev), Some(phone));
+        // The driver asks for a turn soon by itself: nothing else wakes
+        // it when udev hands the node over.
+        assert!(
+            d.next_due()
+                .is_some_and(|wait| wait <= Duration::from_millis(USB_RETRY_MS))
+        );
         // Still not ours a turn later: nothing changes.
         d.drain();
         assert_eq!(stops.load(Ordering::SeqCst), 0);
@@ -2423,6 +2631,113 @@ mod tests {
         assert_eq!(d.android.offer.fps, fps);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(!d.active());
+    }
+
+    #[test]
+    fn a_new_resolution_starts_a_running_android_auto_session_again() {
+        let mut d = test_driver();
+        let old = d.android.offer;
+        // Unchanged: nothing happens.
+        d.set_android_resolution(old.resolution);
+        assert!(d.restart_at.is_none());
+        // What this system's decoder leaves of another tier.
+        let asked = if old.resolution == 2 { 1 } else { 2 };
+        let mut want = old;
+        want.resolution = asked;
+        want.fit(lehu_video::caps(), d.android_codec);
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut fake = Fake::new(&cmds, &stops);
+        fake.kind = Kind::AndroidAuto;
+        fake.link = Link::Wifi;
+        d.adopt(Box::new(fake));
+        d.set_android_resolution(asked);
+        assert_eq!(d.android.offer, want);
+        // The codecs and the frame rate stay as they were.
+        assert_eq!((want.codecs, want.fps), (old.codecs, old.fps));
+        let restarted = usize::from(want != old);
+        assert_eq!(stops.load(Ordering::SeqCst), restarted);
+        assert_eq!(d.active(), want == old);
+    }
+
+    #[test]
+    fn auto_takes_the_panels_resolution_and_the_log_names_both() {
+        let mut d = test_driver();
+        // As shipped, without a display: auto, 480p.
+        assert_eq!((d.android_resolution, d.android.offer.resolution), (0, 1));
+        assert_eq!(
+            resolution_words(d.android_resolution, &d.android.offer),
+            "resolution auto, 480p (800x480)"
+        );
+        // On a panel: what this system's decoder leaves of its tier.
+        d.android.offer.panel = Some((1600, 600));
+        let mut want = d.android.offer;
+        want.resolution = 0;
+        want.fit(lehu_video::caps(), d.android_codec);
+        d.set_android_resolution(2);
+        d.set_android_resolution(0);
+        assert_eq!(d.android_resolution, 0);
+        assert_eq!(d.android.offer, want);
+        assert!(want.resolution >= 1);
+    }
+
+    #[test]
+    fn the_boards_largest_resolution_holds_what_the_screens_choose() {
+        let mut d = test_driver();
+        d.android.offer.panel = Some((1600, 600));
+        d.android.offer.max_resolution = 2;
+        // 1080p chosen, and auto, which is 1080p on this panel: 720p at
+        // most, less where this system's decoder takes less.
+        for choice in [3, 0] {
+            d.set_android_resolution(1);
+            d.set_android_resolution(choice);
+            assert_eq!(d.android_resolution, choice);
+            let applied = d.android.offer.resolution;
+            assert!((1..=2).contains(&applied), "{applied}");
+            let words = resolution_words(choice, &d.android.offer);
+            assert!(
+                words.starts_with(if choice == 0 {
+                    "resolution auto, "
+                } else {
+                    "resolution 1080p, "
+                }),
+                "{words}"
+            );
+            assert!(!words.contains("1920x1080"), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_wide_panel_shows_android_autos_content_area_only() {
+        let mut d = test_driver();
+        d.android.offer.resolution = 3;
+        d.android.offer.panel = Some((1600, 600));
+        // No session: nothing to crop.
+        assert_eq!(d.android_content(), None);
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut fake = Fake::new(&cmds, &stops);
+        fake.kind = Kind::AndroidAuto;
+        d.adopt(Box::new(fake));
+        assert_eq!(
+            d.android_content(),
+            Some(lehu_video::Content {
+                picture: (1920, 1080),
+                rect: lehu_drm::Crop {
+                    x: 160,
+                    y: 240,
+                    width: 1600,
+                    height: 600,
+                },
+            })
+        );
+        // A panel of the picture's own size: all of it, as before.
+        d.android.offer.panel = Some((1920, 1080));
+        assert_eq!(d.android_content(), None);
+        // CarPlay draws for the panel itself.
+        let (mut d, _, _) = driver();
+        d.android.offer.panel = Some((1600, 600));
+        assert_eq!(d.android_content(), None);
     }
 
     #[test]

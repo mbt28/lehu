@@ -24,8 +24,9 @@ const SHAPE: [(f32, f32); 7] = [
 const EDGE: f32 = 1.4;
 
 /// Draw the pointer into `dst`, B G R A rows `pitch` bytes apart, its
-/// square's top left at the start.
-pub(crate) fn draw(dst: &mut [u8], pitch: usize) {
+/// square's top left at the start; turned by `rotate` for a panel on its
+/// side, so that it stands upright to the user.
+pub(crate) fn draw(dst: &mut [u8], pitch: usize, rotate: lehu_core::rotate::Rotate) {
     let size = SIZE as usize;
     for y in 0..size {
         for x in 0..size {
@@ -40,7 +41,8 @@ pub(crate) fn draw(dst: &mut [u8], pitch: usize) {
                     out += 1;
                 }
             }
-            let at = y * pitch + x * 4;
+            let (bx, by) = rotate.pixel((x as i64, y as i64), SIZE, SIZE);
+            let at = by as usize * pitch + bx as usize * 4;
             if let Some(p) = dst.get_mut(at..at + 4) {
                 p.copy_from_slice(&pixel(out, fill));
             }
@@ -98,7 +100,7 @@ mod tests {
     fn the_pointer_fits_its_square_and_a_16_colour_palette() {
         let size = SIZE as usize;
         let mut px = vec![0u8; size * size * 4];
-        draw(&mut px, size * 4);
+        draw(&mut px, size * 4, lehu_core::rotate::Rotate::None);
         let mut colours = std::collections::BTreeSet::new();
         let chunks = px.as_chunks::<4>().0;
         for p in chunks {
@@ -116,6 +118,27 @@ mod tests {
         // The shape and its edge stay inside the square.
         for &(x, y) in &SHAPE {
             assert!(x + HOT.0 as f32 + EDGE < SIZE as f32 && y + HOT.1 as f32 + EDGE < SIZE as f32);
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_drawn_turned_for_a_panel_on_its_side() {
+        use lehu_core::rotate::Rotate;
+        let size = SIZE as usize;
+        let mut up = vec![0u8; size * size * 4];
+        draw(&mut up, size * 4, Rotate::None);
+        let up = up.as_chunks::<4>().0;
+        for r in [Rotate::Right, Rotate::Left] {
+            let mut px = vec![0u8; size * size * 4];
+            draw(&mut px, size * 4, r);
+            let px = px.as_chunks::<4>().0;
+            // Each pixel where the turn puts it: the same picture, turned.
+            for y in 0..size {
+                for x in 0..size {
+                    let (bx, by) = r.pixel((x as i64, y as i64), SIZE, SIZE);
+                    assert_eq!(px[by as usize * size + bx as usize], up[y * size + x]);
+                }
+            }
         }
     }
 }

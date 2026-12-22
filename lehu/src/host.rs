@@ -51,6 +51,9 @@ const THEN_HINT_M: u32 = 300;
 /// much at its left, top, right and bottom: some room round it, and at the
 /// foot the map's bar while it shows the route (84 px, MapBar.height).
 const MAP_PREVIEW_INSET: [u32; 4] = [32, 32, 32, 84 + 24];
+/// On a wide panel the bar is a panel at the map's side, not on it: the
+/// room round the route only.
+const MAP_PREVIEW_INSET_WIDE: [u32; 4] = [32, 32, 32, 32];
 
 /// Map > Go to offers this many destinations, and remembers this many.
 const MAP_RESULTS: usize = 20;
@@ -168,6 +171,14 @@ pub struct AppHost {
     changed_at: Option<u64>,
     /// Counts the settings' changes: the loop applies them when it moves.
     settings_gen: u32,
+    /// The largest Android Auto resolution the decoder takes and the board
+    /// allows (`android-auto.max-resolution`), and the one Auto means on
+    /// this panel, within it.
+    android_tiers: u32,
+    android_auto_tier: u32,
+    /// The panel in pixels and in millimetres, as the user sees it: what
+    /// the density's auto goes by.
+    android_panel: Option<((u32, u32), (u32, u32))>,
     audio: Arc<Audio>,
     bt: Option<Arc<lehu_bt::Manager>>,
     bt_view: BtView,
@@ -231,6 +242,9 @@ pub struct AppHost {
     /// The map: the display it goes on, the viewer while its screen is up,
     /// the tile set and the view it shows.
     map_display: Option<Arc<Display>>,
+    /// The factor the screens are drawn at, as they started
+    /// (`lehu_ui::scale`).
+    ui_scale: f32,
     /// The mouse pointer shows on the cursor plane.
     pointer_shown: bool,
     map: Option<Viewer>,
@@ -283,6 +297,8 @@ pub struct AppHost {
     map_regions_gen: u32,
     map_found: Vec<Found>,
     map_dests: Vec<Destination>,
+    /// What Go to's keyboard may type next (see `map_next_letters`).
+    map_letters: Option<u32>,
     map_finding: Option<Finding>,
     /// The route being found is shown whole once found; and the one shown.
     map_finding_preview: bool,
@@ -332,11 +348,39 @@ impl AppHost {
     ) -> Self {
         // A camera needs the video plane; the probe opens the device for a
         // moment, as FastCarPlay did, so the Video screen knows its rows.
-        let camera_present = display.is_some() && lehu_camera::present(&settings.camera.device);
+        let camera_present = display.as_ref().is_some_and(|d| d.has_video())
+            && lehu_camera::present(&settings.camera.device);
         let map_display = display.clone();
+        let ui_scale = display.as_ref().map_or(1.0, |d| {
+            lehu_ui::scale(d.width(), d.height(), settings.display.ui_size)
+        });
+        // On a wide panel the map has what the screens' side panel leaves.
+        if let Some(d) = &map_display
+            && d.has_map()
+        {
+            let (w, h) = lehu_ui::map_area(d.width(), d.height(), ui_scale);
+            d.set_canvas_area(w, h);
+        }
         let pointer_shown = false;
+        let android_tiers = lehu_aa::proto::Offer::largest_tier(
+            lehu_video::caps(),
+            settings.display.codec,
+            settings.android_auto.max_resolution,
+        );
+        let android_auto_tier =
+            lehu_aa::proto::auto_tier(display.as_ref().map(|d| (d.width(), d.height())))
+                .min(android_tiers);
+        let android_panel = display.as_ref().map(|d| {
+            (
+                (d.width(), d.height()),
+                crate::session::panel_mm(&settings, d),
+            )
+        });
         let camera = display.map(Camera::new);
         Self {
+            android_tiers,
+            android_auto_tier,
+            android_panel,
             settings,
             user,
             image,
@@ -388,6 +432,7 @@ impl AppHost {
             update_install: false,
             video_bytes: 0,
             map_display,
+            ui_scale,
             pointer_shown,
             map: None,
             map_set: None,
@@ -420,6 +465,7 @@ impl AppHost {
             map_regions_gen: 0,
             map_found: Vec::new(),
             map_dests: Vec::new(),
+            map_letters: None,
             map_finding: None,
             map_finding_preview: false,
             map_preview: None,
@@ -675,6 +721,33 @@ impl AppHost {
     }
 
     /// The access point was reconfigured since the last call.
+    /// At start: the access point's name, passphrase and channel as its
+    /// hostapd.conf has them, mirrored into the settings when they differ.
+    /// The file wins: the phones are told from it, and the screens must
+    /// show the same, or changing the name alone would write the settings'
+    /// passphrase over one the system generated. Nothing is written to
+    /// the file and the access point is not restarted.
+    pub fn mirror_access_point(&mut self) {
+        let Some(ap) = AccessPoint::ahead_of(&self.settings.wifi) else {
+            return;
+        };
+        log::info!(
+            "wifi: the settings follow {}: '{}', channel {}",
+            self.settings.wifi.hostapd_conf,
+            ap.ssid,
+            ap.channel
+        );
+        if ap.ssid != self.settings.wifi.ssid {
+            self.persist_any("wifi.ssid", ap.ssid.as_str());
+        }
+        if ap.passphrase != self.settings.wifi.passphrase {
+            self.persist_any("wifi.passphrase", ap.passphrase.as_str());
+        }
+        if ap.channel != self.settings.wifi.channel {
+            self.persist_any("wifi.channel", ap.channel);
+        }
+    }
+
     pub fn take_ap_changed(&mut self) -> bool {
         std::mem::take(&mut self.ap_changed)
     }
@@ -720,7 +793,7 @@ impl AppHost {
     }
 
     pub fn camera_key(&self) -> u32 {
-        self.settings.camera.key
+        self.settings.camera.switch_key()
     }
 
     /// The map's screen is up: the loop should show the map.
@@ -746,6 +819,11 @@ impl AppHost {
             self.map_note = "No display for the map".into();
             return false;
         };
+        if !display.has_map() {
+            // One plane, and the screens have it.
+            self.map_note = "This display cannot show the map".into();
+            return false;
+        }
         let dir = self.map_dir();
         let whole = match self.map_check_region(&dir) {
             Ok(whole) => whole,
@@ -902,7 +980,14 @@ impl AppHost {
             }
             None => None,
         };
-        match Viewer::start(display, set.clone(), night, view, self.map_marker_plane()) {
+        match Viewer::start(
+            display,
+            set.clone(),
+            night,
+            view,
+            self.map_marker_plane(),
+            self.settings.map.small_memory,
+        ) {
             Ok(viewer) => {
                 viewer.set_night(self.night_now());
                 self.map = Some(viewer);
@@ -1611,8 +1696,13 @@ impl AppHost {
         let view = match (&self.map_set, &self.map_display) {
             (Some(set), Some(display)) => View::fitting(
                 &line,
-                (display.width(), display.height()),
-                MAP_PREVIEW_INSET,
+                display.canvas_area(),
+                if lehu_ui::wide(display.width(), display.height(), self.ui_scale) {
+                    MAP_PREVIEW_INSET_WIDE
+                } else {
+                    MAP_PREVIEW_INSET
+                }
+                .map(|px| lehu_ui::scaled(px, self.ui_scale)),
                 set.min_zoom,
                 set.top_zoom(),
             )
@@ -1813,6 +1903,13 @@ impl Host for AppHost {
         // the wireless listeners start over.
         if radio.channel != self.settings.wifi.channel {
             self.persist_any("wifi.channel", radio.channel);
+        }
+        // The country as the file has it now, so a later change of the
+        // name does not write an older one of ours over it.
+        if let Ok(now) = AccessPoint::read_radio(&self.settings.wifi)
+            && now.country != self.settings.wifi.country
+        {
+            self.persist_any("wifi.country", now.country.as_str());
         }
         self.ap_changed = true;
         Ok(applied)
@@ -2056,7 +2153,30 @@ impl Host for AppHost {
     }
 
     fn mouse_available(&self) -> bool {
-        self.map_cursor_available()
+        self.map_display.as_ref().is_some_and(|d| d.has_pointer())
+    }
+
+    fn map_offered(&self) -> bool {
+        self.map_display.as_ref().is_none_or(|d| d.has_map())
+    }
+
+    fn android_tiers(&self) -> u32 {
+        self.android_tiers
+    }
+
+    fn android_auto_tier(&self) -> u32 {
+        self.android_auto_tier
+    }
+
+    fn android_auto_dpi(&self) -> u32 {
+        // As the session's offer has it: the resolution in force decides
+        // how many pixels cross the panel.
+        let mut offer = lehu_aa::Config::from_settings(&self.settings).offer;
+        offer.panel = self.android_panel.map(|(px, _)| px);
+        offer.panel_mm = self.android_panel.map(|(_, mm)| mm);
+        offer.dpi = 0;
+        offer.fit(lehu_video::caps(), self.settings.display.codec);
+        offer.density()
     }
 
     fn map_cursor_available(&self) -> bool {
@@ -2185,6 +2305,7 @@ impl Host for AppHost {
                 .map_or_else(Vec::new, |r| r.search(query, near, MAP_RESULTS))
         };
         self.map_dests = self.map_found.iter().map(destination).collect();
+        self.map_letters = self.map_router.as_ref().and_then(|r| r.next_letters(query));
     }
 
     /// Go to's list filled with the `limit` nearest points of interest of
@@ -2197,6 +2318,7 @@ impl Host for AppHost {
             _ => Vec::new(),
         };
         self.map_dests = self.map_found.iter().map(destination).collect();
+        self.map_letters = None;
     }
 
     fn map_can_find(&self, kind: Nearby) -> bool {
@@ -2207,6 +2329,10 @@ impl Host for AppHost {
 
     fn map_destinations(&self) -> &[Destination] {
         &self.map_dests
+    }
+
+    fn map_next_letters(&self) -> Option<u32> {
+        self.map_letters
     }
 
     fn map_go(&mut self, index: usize) {

@@ -24,6 +24,7 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The codecs LEHU's decoder takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -579,11 +580,29 @@ fn probe() -> Caps {
     caps
 }
 
+/// Set before the first `caps`: the phones are asked for H.264 only.
+static H264_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// For a display whose pictures the decoder has to turn (a panel on its
+/// side): Allwinner's video engine turns H.264 as it decodes and nothing
+/// else, so HEVC is not offered there. Call before the first `caps`.
+pub fn h264_only() {
+    H264_ONLY.store(true, Ordering::Relaxed);
+}
+
 /// What the system decodes; probed once, on the first call, and logged.
 pub fn caps() -> &'static Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     CAPS.get_or_init(|| {
-        let c = probe();
+        let mut c = probe();
+        if H264_ONLY.load(Ordering::Relaxed) && c.has(Codec::Hevc) {
+            log::info!(
+                "video: the screens are turned, and only H.264 is turned by the decoder: no HEVC"
+            );
+            c.formats[Format::from(Codec::Hevc).index()]
+                .hardware
+                .clear();
+        }
         if c.has(Codec::H264) || c.has(Codec::Hevc) {
             log::info!("{}", c.summary());
         } else {

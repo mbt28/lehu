@@ -211,16 +211,18 @@ impl Keys {
         ctl: &mut Controls,
         sink: &mut dyn Sink,
     ) {
-        // Settings > Video > Camera key: the next key is learned, not used
-        // (Esc and Back still cancel the question). The learned key then
-        // switches to the camera and back from anywhere, and does nothing
-        // else. Neither press leaves a held entry, so the release is dropped.
-        if ctl.learning && code != evdev::KEY_ESC && code != evdev::KEY_BACK {
+        // Settings > Video > Camera key: the next key is learned, not used.
+        // The learned key then switches to the camera and back from
+        // anywhere, and does nothing else, so a key that moves around the
+        // screens is never learned: it keeps doing its job (Esc and Back
+        // cancel the question, the arrows and Enter work its buttons).
+        // Neither press leaves a held entry, so the release is dropped.
+        if ctl.learning && !keymap::navigates(code) {
             ctl.learning = false;
             sink.key_learned(code);
             return;
         }
-        if code != 0 && code == ctl.camera_key {
+        if code != 0 && code == ctl.camera_key && !keymap::navigates(code) {
             sink.camera_toggle();
             return;
         }
@@ -853,13 +855,13 @@ mod tests {
     #[test]
     fn the_camera_key_toggles_the_camera_and_nothing_else() {
         let mut r = rig(Route::Screens, true);
-        r.ctl.camera_key = KEY_UP;
-        r.key(KEY_UP, 1, 1);
-        r.key(KEY_UP, 0, 2);
+        r.ctl.camera_key = F1;
+        r.key(F1, 1, 1);
+        r.key(F1, 0, 2);
         assert_eq!(r.out(), vec![Out::Camera]);
         assert_eq!(r.tick(1000), None);
         r.keys.set_route(Route::Phone, &mut r.sink);
-        r.key(KEY_UP, 1, 3);
+        r.key(F1, 1, 3);
         assert_eq!(r.out(), vec![Out::Camera]);
         // No camera key configured: 0 never matches a key.
         r.ctl.camera_key = 0;
@@ -882,10 +884,50 @@ mod tests {
         r.key(F1, 0, 4);
         assert!(!r.ctl.learning);
         assert_eq!(r.out(), vec![Out::Learned(F1)]);
-        // A gamepad button is learned as the key it stands for.
+    }
+
+    #[test]
+    fn a_key_that_moves_around_the_screens_is_never_the_camera_key() {
+        let mut r = rig(Route::Screens, false);
+        // Not learned: Enter, an arrow, a mouse or gamepad button work the
+        // question's buttons as ever, and learning goes on.
         r.ctl.learning = true;
-        r.key(BTN_SOUTH, 1, 5);
-        assert_eq!(r.out(), vec![Out::Learned(KEY_ENTER)]);
+        for (code, nav_) in [
+            (KEY_ENTER, Nav::Ok),
+            (KEY_UP, Nav::Up),
+            (BTN_LEFT, Nav::Ok),
+            (BTN_SOUTH, Nav::Ok),
+        ] {
+            r.key(code, 1, 1);
+            r.key(code, 0, 2);
+            assert!(r.ctl.learning, "{code}");
+            assert_eq!(
+                r.out(),
+                vec![nav(nav_, Value::Press), nav(nav_, Value::Release)],
+                "{code}"
+            );
+        }
+        r.key(F1, 1, 3);
+        assert_eq!(r.out(), vec![Out::Learned(F1)]);
+        // Settings that hold one anyway: the key does its own job.
+        r.ctl.camera_key = KEY_ENTER;
+        r.key(KEY_ENTER, 1, 4);
+        r.key(KEY_ENTER, 0, 5);
+        assert_eq!(
+            r.out(),
+            vec![nav(Nav::Ok, Value::Press), nav(Nav::Ok, Value::Release)]
+        );
+    }
+
+    #[test]
+    fn the_settings_list_of_navigation_keys_is_the_readers_own() {
+        for code in 0..0x300u16 {
+            assert_eq!(
+                keymap::navigates(code),
+                lehu_core::settings::navigation_key(u32::from(code)),
+                "key {code}"
+            );
+        }
     }
 
     #[test]

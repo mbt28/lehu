@@ -32,6 +32,11 @@ const BATCH: usize = 64;
 /// to the input group a moment later -- several seconds on a busy board.
 const OPEN_RETRY_MS: u64 = 100;
 const OPEN_RETRY_FOR_MS: u64 = 10_000;
+/// After that it is said once and tried at a slower pace: a board short
+/// of memory has taken longer, and a receiver behind a hub has refused
+/// the first opens.
+const OPEN_RETRY_SLOW_MS: u64 = 2000;
+const OPEN_RETRY_SLOW_FOR_MS: u64 = 120_000;
 
 const INPUT_DIR: &CStr = c"/dev/input";
 const DEV_DIR: &CStr = c"/dev";
@@ -56,6 +61,8 @@ struct Retry {
     node: NodeName,
     next: u64,
     until: u64,
+    /// Past the quick tries: said, and tried slowly until `until`.
+    slow: bool,
 }
 
 pub(crate) struct Reader<S: Sink> {
@@ -249,14 +256,20 @@ impl<S: Sink> Reader<S> {
                     self.retries.swap_remove(i);
                     continue;
                 }
+                if now >= r.until && r.slow {
+                    log::warn!("input: {}: left alone, it never opened", r.node);
+                    self.retries.swap_remove(i);
+                    continue;
+                }
                 if now >= r.until {
                     // Only a node its group may read says the user is not
                     // in that group; one that is still root's alone waits
-                    // for udev, and the attribute watch opens it then.
+                    // for udev. Either way it is tried on, slowly.
                     if group_may_read(&r.node) {
                         log::warn!(
-                            "input: {}: cannot open; is the user in the input group?",
-                            r.node
+                            "input: {}: cannot open yet ({}); is the user in the input group? Trying on",
+                            r.node,
+                            open_error(&r.node)
                         );
                     } else {
                         log::info!(
@@ -264,10 +277,15 @@ impl<S: Sink> Reader<S> {
                             r.node
                         );
                     }
-                    self.retries.swap_remove(i);
-                    continue;
+                    self.retries[i].slow = true;
+                    self.retries[i].until = now + OPEN_RETRY_SLOW_FOR_MS;
                 }
-                self.retries[i].next = now + OPEN_RETRY_MS;
+                self.retries[i].next = now
+                    + if self.retries[i].slow {
+                        OPEN_RETRY_SLOW_MS
+                    } else {
+                        OPEN_RETRY_MS
+                    };
             }
             let due = self.retries[i].next;
             next = Some(next.map_or(due, |d| d.min(due)));
@@ -538,6 +556,7 @@ impl<S: Sink> Reader<S> {
             node: name,
             next: now + OPEN_RETRY_MS,
             until: now + OPEN_RETRY_FOR_MS,
+            slow: false,
         });
     }
 
@@ -595,15 +614,16 @@ impl<S: Sink> Reader<S> {
             self.open_touch(file, name);
             return;
         }
-        // Only Bluetooth HID devices are keyboards: the touchscreen's I2C
-        // device reports keys too and must not be taken, let alone grabbed.
+        // Only Bluetooth and USB HID devices are keyboards: the touchscreen's
+        // I2C device reports keys too and must not be taken, let alone grabbed.
         // A device counts when it has keys this reader uses, a hat, or a
         // wheel: a keyboard's touchpad half is read for its wheel and click.
         // A mouse counts on any bus: its moves are the pointer's.
         let pointer =
             has(&rel, evdev::REL_X) && has(&rel, evdev::REL_Y) && has(&key, evdev::BTN_LEFT);
+        let hid = bluetooth || evdev::id(fd).is_ok_and(|id| id.bustype == evdev::BUS_USB);
         if pointer
-            || bluetooth
+            || hid
                 && (keymap::useful_keys(&key)
                     || has(&abs, evdev::ABS_HAT0X)
                     || has(&abs, evdev::ABS_HAT0Y)
@@ -640,17 +660,23 @@ impl<S: Sink> Reader<S> {
             self.config.swap_xy,
             self.config.invert_x,
             self.config.invert_y,
-        );
+        )
+        .turned_for(self.config.rotate, self.config.panel);
         let mut namebuf = [0u8; 80];
         log::info!(
-            "input: touch {name} '{}' x {}..{} y {}..{} {} slots{}",
+            "input: touch {name} '{}' x {}..{} y {}..{} {} slots{}{}",
             evdev::name(fd, &mut namebuf),
             xr.0,
             xr.1,
             yr.0,
             yr.1,
             nslots,
-            if mt { "" } else { " (single-touch)" }
+            if mt { "" } else { " (single-touch)" },
+            if cal.is_turned() {
+                ", turned with the screens"
+            } else {
+                ""
+            }
         );
         self.touch = Some(TouchDev {
             file,
@@ -721,6 +747,16 @@ fn group_may_read(name: &NodeName) -> bool {
 
 fn group_rw(mode: u32) -> bool {
     mode & 0o060 == 0o060
+}
+
+/// Why a node does not open, for the log.
+fn open_error(name: &NodeName) -> String {
+    let mut buf = [0u8; PATH_BUF];
+    match name.path(&mut buf).map(open_node) {
+        Some(Err(e)) => e.to_string(),
+        Some(Ok(_)) => "it opens now".into(),
+        None => "its name is too long".into(),
+    }
 }
 
 fn open_node(path: &CStr) -> io::Result<File> {

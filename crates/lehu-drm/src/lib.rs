@@ -33,7 +33,7 @@ mod frame;
 mod pointer;
 mod request;
 
-pub use display::{CURSOR_SIZE, Canvas, CanvasFormat, Display, Show, Sprite};
+pub use display::{CURSOR_SIZE, Canvas, CanvasFormat, Display, Show, Sprite, shot_head};
 pub use drm::buffer::DrmFourcc as Fourcc;
 pub use error::Error;
-pub use frame::{Frame, FrameError, MAX_PLANES, Plane};
+pub use frame::{Crop, Frame, FrameError, MAX_PLANES, Plane};

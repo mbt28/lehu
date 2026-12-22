@@ -21,9 +21,27 @@ pub struct Window {
     pub decode_us: u64,
     pub decode_us_max: u32,
     pub depth_max: u32,
+    /// The queue's depth at each unit taken, summed.
+    pub depth_sum: u32,
+    /// Pictures turned by the rotation unit, what the turns took and what
+    /// was waited for a turned picture to come free before each.
+    pub turned: u32,
+    pub turn_us: u64,
+    pub turn_us_max: u32,
+    pub wait_us: u64,
+    pub wait_us_max: u32,
 }
 
 impl Window {
+    /// A picture waited `wait_us` for the screen and took `turn_us` to turn.
+    pub fn turned(&mut self, wait_us: u32, turn_us: u32) {
+        self.turned += 1;
+        self.turn_us += u64::from(turn_us);
+        self.turn_us_max = self.turn_us_max.max(turn_us);
+        self.wait_us += u64::from(wait_us);
+        self.wait_us_max = self.wait_us_max.max(wait_us);
+    }
+
     /// A decode took `us`.
     pub fn decoded(&mut self, us: u32) {
         self.decoded += 1;
@@ -43,7 +61,7 @@ impl Window {
         } else {
             0
         };
-        Some(format!(
+        let mut line = format!(
             "[Cedrus] in {} fps, decode {} fps (avg {} ms, max {} ms), shown {} fps, {} superseded, {} dropped, queue peak {} ({}.{}s)",
             per_s(self.input),
             per_s(self.decoded),
@@ -55,7 +73,24 @@ impl Window {
             self.depth_max,
             span_ms / 1000,
             (span_ms % 1000) / 100,
-        ))
+        );
+        // Where the rotation unit turns the pictures: tenths of a
+        // millisecond, and how deep the queue sat.
+        if self.turned > 0 {
+            let tenths = |us: u64| format!("{}.{}", us / 1000, (us % 1000) / 100);
+            let n = u64::from(self.turned);
+            let depth = u64::from(self.depth_sum) * 10 / u64::from(self.input.max(1));
+            line.push_str(&format!(
+                "; queue avg {}.{}, turn avg {} ms max {} ms, wait avg {} ms max {} ms",
+                depth / 10,
+                depth % 10,
+                tenths(self.turn_us / n),
+                tenths(u64::from(self.turn_us_max)),
+                tenths(self.wait_us / n),
+                tenths(u64::from(self.wait_us_max)),
+            ));
+        }
+        Some(line)
     }
 }
 
@@ -102,6 +137,7 @@ mod tests {
             decode_us: 300 * 7_400,
             decode_us_max: 12_900,
             depth_max: 3,
+            ..Window::default()
         };
         assert_eq!(
             w.line(5000).as_deref(),
@@ -124,6 +160,20 @@ mod tests {
         };
         assert!(w.line(5000).is_some_and(|l| l.contains("2 dropped")));
         assert!(w.line(0).is_some(), "a zero span does not divide");
+    }
+
+    #[test]
+    fn turned_pictures_add_their_times_and_the_queues_depth() {
+        let mut w = Window {
+            input: 10,
+            depth_sum: 25,
+            ..Window::default()
+        };
+        w.turned(1_000, 3_400);
+        w.turned(12_000, 3_600);
+        assert!(w.line(5000).is_some_and(|l| l.ends_with(
+            "; queue avg 2.5, turn avg 3.5 ms max 3.6 ms, wait avg 6.5 ms max 12.0 ms"
+        )));
     }
 
     #[test]

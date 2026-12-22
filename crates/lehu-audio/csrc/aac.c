@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Mehmet Tekbas */
 /*
- * AAC-LC access units to S16 PCM through libavcodec's fixed-point decoder.
+ * AAC-LC access units to S16 PCM through libavcodec, by its fixed-point
+ * decoder or its float one as the caller says.
  *
  * The ARM926 has no FPU: ffmpeg's default AAC decoder runs on soft-float
  * and took most of the core (61% measured on FastCarPlay in October 2026);
  * "aac_fixed" emits S32P, of which the top 16 bits are taken here, in C, so
- * the per-sample loop stays out of the Rust hot path's way and float
- * formats (a host's float decoder) are still handled. Apple sends raw AAC-LC
- * units without ADTS, so the decoder is given the 2-byte
- * AudioSpecificConfig the stream's rate and channels describe.
+ * the per-sample loop stays out of the Rust hot path's way. On a CPU with
+ * a float unit the float decoder ("aac", FLTP) is the one ffmpeg has its
+ * SIMD for, and the caller asks for it; whichever is asked for, the other
+ * is taken when the library lacks the first. Apple sends raw AAC-LC units
+ * without ADTS, so the decoder is given the 2-byte AudioSpecificConfig the
+ * stream's rate and channels describe.
  */
 #include <errno.h>
 #include <stddef.h>
@@ -61,13 +64,16 @@ static void fail(char *err, size_t len, const char *msg)
 
 void lehu_aac_close(struct lehu_aac *d);
 
-struct lehu_aac *lehu_aac_open(int rate, int channels, char *err, size_t errlen)
+struct lehu_aac *lehu_aac_open(int rate, int channels, int prefer_float,
+			       char *err, size_t errlen)
 {
 	if (channels < 1 || channels > 2) {
 		fail(err, errlen, "AAC: 1 or 2 channels");
 		return NULL;
 	}
-	const AVCodec *dec = avcodec_find_decoder_by_name("aac_fixed");
+	const AVCodec *fixed = avcodec_find_decoder_by_name("aac_fixed");
+	const AVCodec *flt = avcodec_find_decoder_by_name("aac");
+	const AVCodec *dec = prefer_float ? (flt ? flt : fixed) : (fixed ? fixed : flt);
 	if (!dec)
 		dec = avcodec_find_decoder(AV_CODEC_ID_AAC);
 	if (!dec) {
@@ -162,7 +168,7 @@ static long write_frame(const AVFrame *f, int16_t *out, size_t cap, int upmix)
 		break;
 	case AV_SAMPLE_FMT_FLTP:
 	case AV_SAMPLE_FMT_FLT:
-		/* A host's float decoder; never the board's (aac_fixed). */
+		/* The float decoder: a CPU with a float unit. */
 		for (int i = 0; i < n; i++) {
 			for (int c = 0; c < ch; c++) {
 				float s = f->format == AV_SAMPLE_FMT_FLTP

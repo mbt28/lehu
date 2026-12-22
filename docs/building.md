@@ -31,6 +31,22 @@ On a Buildroot image, the external tree in
 its settings, init script and permissions; on a Yocto image, the layer in
 [packaging/yocto](../packaging/yocto) does the same.
 
+### A processor's own instructions
+
+The repository's build is generic for each architecture: a binary runs on
+every board of it. An image for one known processor may add that
+processor's own instructions in its package, never in the repository's
+Cargo configuration. For a T-Head C906 (Allwinner D1s, F133):
+
+```sh
+export RUSTFLAGS="-C target-feature=+xtheadba,+xtheadbb,+xtheadbs,+xtheadcondmov,+xtheadmemidx,+xtheadmempair,+xtheadmac"
+cargo build --release --target riscv64gc-unknown-linux-gnu
+```
+
+Measured on a D1s (December 2026): a turned map picture takes about 5 %
+less time; video and sound are unchanged. Such a binary stops with an
+illegal instruction on any other RISC-V processor.
+
 ## Raspberry Pi
 
 On Raspberry Pi OS (64-bit, Trixie), with Rust from
@@ -84,6 +100,9 @@ The screens can be rendered to images without a board:
 ```sh
 LEHU_SHOTS=/tmp/shots cargo test -p lehu-ui shots -- --ignored
 ```
+
+They are drawn for an 800 x 480 panel; `LEHU_SHOTS_SIZE=1600x600` draws
+them for another, such as a wide one.
 
 ## Lint and format
 
@@ -191,7 +210,7 @@ A few tools for bring-up:
 | `lehu --check-config` | validates the settings layers and names the line of an error |
 | `lehu --print-config` | prints the settings in force |
 | `lehu --decoders` | lists the hardware decoders found and what each phone is offered |
-| `lehu --cpu` | prints the CPU features found |
+| `lehu --cpu` | prints the CPU features found, the paths taken for them (float or fixed-point decoding, the cipher offered) and what the kernel's crypto has |
 | `lehu --display-test` | draws on the panel's planes |
 | `lehu --camera-test [SECONDS]` | shows the camera and lists its inputs and levels |
 | `lehu --import PRESET [USERSETTINGS]` | converts FastCarPlay settings files |

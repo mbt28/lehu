@@ -10,8 +10,8 @@
 //! Back leaves.
 //!
 //! The menu is a column of rows at the right, over the map: My position
-//! (while the map is off it), Stop route (on a route of ours), Go to, Home,
-//! Work, Route (with the road data) and Voice. Route opens its choices in
+//! (while the map is off it), Go to, Home, Work, Route (with the road
+//! data), Voice, and last Stop route (on a route of ours). Route opens its choices in
 //! the column's place -- the fastest or the shortest, motorways avoided or
 //! not -- which Back leaves for the menu's rows again; the route driven,
 //! if any, is found anew with them once they are left. The knob walks it as any list --

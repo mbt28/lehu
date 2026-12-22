@@ -38,6 +38,8 @@ mod graph;
 mod hw;
 mod labels;
 mod nv12;
+#[doc(hidden)]
+pub mod offscreen;
 mod pmtiles;
 pub mod region;
 mod route;
@@ -68,8 +70,12 @@ pub use viewer::{CAMERA_ZOOM, CameraMarks, Marker, Route, Turning, Viewer};
 pub use voice::{CameraWatch, Clip, Voice, camera_lead};
 
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
 mod store_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;

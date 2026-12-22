@@ -8,15 +8,17 @@ use crate::evdev::*;
 use crate::{Nav, PhoneButton};
 
 /// Gamepad buttons and d-pads act as the keyboard keys they stand for; a
-/// wheel's click is the rotary knob's press.
+/// wheel's click is the rotary knob's press. A mouse that is not a
+/// pointer (the reader takes a pointer's buttons before this) is a knob
+/// with keys: its left button the press too, its right one Back.
 pub fn normalize(code: u16) -> u16 {
     match code {
         BTN_DPAD_UP => KEY_UP,
         BTN_DPAD_DOWN => KEY_DOWN,
         BTN_DPAD_LEFT => KEY_LEFT,
         BTN_DPAD_RIGHT => KEY_RIGHT,
-        BTN_SOUTH | BTN_MIDDLE => KEY_ENTER,
-        BTN_EAST => KEY_ESC,
+        BTN_SOUTH | BTN_MIDDLE | BTN_LEFT => KEY_ENTER,
+        BTN_EAST | BTN_RIGHT => KEY_ESC,
         BTN_START | BTN_MODE => KEY_HOMEPAGE,
         _ => code,
     }
@@ -77,6 +79,13 @@ pub fn volume_key(code: u16) -> Option<VolumeKey> {
         KEY_MUTE => Some(VolumeKey::Mute),
         _ => None,
     }
+}
+
+/// A key that moves around the screens (after `normalize`: the mouse and
+/// gamepad buttons that stand for one too). Never learned as the camera
+/// key, and never the camera key if the settings hold one.
+pub fn navigates(code: u16) -> bool {
+    nav_key(normalize(code)).is_some()
 }
 
 /// The navigation meaning of a key on the screens.
@@ -184,6 +193,8 @@ mod tests {
     #[test]
     fn gamepads_and_wheel_clicks_normalise() {
         assert_eq!(normalize(BTN_DPAD_LEFT), KEY_LEFT);
+        assert_eq!(normalize(BTN_LEFT), KEY_ENTER);
+        assert_eq!(normalize(BTN_RIGHT), KEY_ESC);
         assert_eq!(normalize(BTN_SOUTH), KEY_ENTER);
         assert_eq!(normalize(BTN_MIDDLE), KEY_ENTER);
         assert_eq!(normalize(BTN_EAST), KEY_ESC);

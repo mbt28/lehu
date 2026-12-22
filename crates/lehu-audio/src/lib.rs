@@ -55,7 +55,10 @@ pub use decoder::{Decoder, decode_pcm_be, pcm_samples};
 pub use engine::{MAX_BUFFER_MS, MIX_PERIOD, MIX_PERIOD_MS, PROMPT_WAIT_MS, SILENCE_LEVEL};
 pub use mic::{DcBlocker, Mic, frame_samples};
 pub use mixer::{AUX_DEPTH, Input, MAIN_DEPTH, Mixer, PROMPT_DEPTH};
-pub use opus::{MAX_FRAME, OpusDecoder, OpusEncoder, available as opus_available};
+pub use opus::{
+    MAX_FRAME, OpusDecoder, OpusEncoder, available as opus_available, is_fixed as opus_is_fixed,
+    version as opus_version,
+};
 pub use segment::{Format, Segment};
 pub use source::MIX_RATE;
 pub use volume::{Volume, mixer_device_for};

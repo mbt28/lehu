@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# The faster paths are found at run time and taken by default (src/cpu.rs).
+# These leave them out of a build whatever the CPU says: the fixed-point
+# audio decoders always, ChaCha20 always.
+[features]
+no-fpu = []
+no-hw-crypto = []
+
 [dependencies]
 libc = "0.2"
 log = "0.4"

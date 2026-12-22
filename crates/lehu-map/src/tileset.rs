@@ -94,9 +94,19 @@ impl TileSet {
         self.pack.is_some()
     }
 
-    /// The night tiles, `night/` under this set's directory, when there
-    /// are; the error when they are there but will not open.
+    /// The night tiles, when there are: the set's own night pack
+    /// (`tiles-night.pmtiles`, the same tiles in the night's colours), or
+    /// a set of its own in `night/` under this set's directory; the error
+    /// when they are there but will not open.
     pub fn night(&self) -> Option<Result<Self, String>> {
+        let packed = self.dir.join(pmtiles::NIGHT_FILE);
+        if self.pack.is_some() && packed.exists() {
+            return Some(Pack::open(&packed).map(|pack| Self {
+                pack: Some(Packed(Arc::new(pack))),
+                land: crate::nv12::NIGHT_LAND,
+                ..self.clone()
+            }));
+        }
         let dir = self.dir.join("night");
         dir.join("map.toml").exists().then(|| Self::open(&dir))
     }

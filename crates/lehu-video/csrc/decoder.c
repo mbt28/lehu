@@ -48,6 +48,11 @@ struct lehu_picture {
 	uint32_t pitches[4];
 	uint32_t offsets[4];
 	uint64_t modifier;
+	/* The picture inside the buffer; the buffer is width x height. */
+	int32_t src_x;
+	int32_t src_y;
+	int32_t src_w;
+	int32_t src_h;
 };
 
 typedef void (*lehu_picture_cb)(void *ctx, const struct lehu_picture *p);
@@ -128,7 +133,8 @@ void lehu_dec_close(struct lehu_dec *d)
 }
 
 /* Opens the decoder; `err` (at least 64 bytes) says why when it fails. */
-struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, char *err, size_t err_len)
+struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, int unturned, char *err,
+			       size_t err_len)
 {
 	const char *why = "out of memory";
 	struct lehu_dec *d = av_mallocz(sizeof(*d));
@@ -150,7 +156,16 @@ struct lehu_dec *lehu_dec_open(int hevc, int low_delay, int fast, char *err, siz
 	enum AVHWDeviceType type = av_hwdevice_find_type_by_name("v4l2request");
 	if (type == AV_HWDEVICE_TYPE_NONE)
 		type = AV_HWDEVICE_TYPE_DRM;
-	if (av_hwdevice_ctx_create(&d->hwdev, type, NULL, NULL, 0) < 0) {
+	/* A decoder that turns its pictures itself (cedrus for a panel on
+	 * its side) is asked to leave them: something else turns them. An
+	 * ffmpeg that does not know the option ignores it, and the pictures
+	 * come turned as before. */
+	AVDictionary *opts = NULL;
+	if (unturned)
+		av_dict_set(&opts, "rotate", "0", 0);
+	int made = av_hwdevice_ctx_create(&d->hwdev, type, NULL, opts, 0);
+	av_dict_free(&opts);
+	if (made < 0) {
 		why = "no v4l2-request hwdevice";
 		goto fail;
 	}
@@ -198,6 +213,15 @@ const char *lehu_dec_name(const struct lehu_dec *d)
 	return d && d->ctx && d->ctx->codec ? d->ctx->codec->name : "";
 }
 
+/*
+ * The reference pictures the stream says it keeps (the SPS's
+ * max_num_ref_frames), known once a picture has been decoded; 0 before.
+ */
+int lehu_dec_refs(const struct lehu_dec *d)
+{
+	return d && d->ctx ? d->ctx->refs : 0;
+}
+
 static void hand_out(struct lehu_dec *d, lehu_picture_cb cb, void *cb_ctx)
 {
 	if (d->frame->format != AV_PIX_FMT_DRM_PRIME)
@@ -211,6 +235,27 @@ static void hand_out(struct lehu_dec *d, lehu_picture_cb cb, void *cb_ctx)
 	p.fourcc = layer->format;
 	p.width = d->frame->width;
 	p.height = d->frame->height;
+	p.src_w = p.width;
+	p.src_h = p.height;
+	/*
+	 * A decoder that turns its pictures for a panel on its side (cedrus
+	 * with sunxi_cedrus.rotation=90) leaves the frame's size as the
+	 * stream's and makes its pool the turned coded size: 608 x 1600 for
+	 * a 1600 x 600 stream. The buffer then holds the picture turned a
+	 * quarter clockwise, the coded padding on its left.
+	 */
+	if (d->frame->hw_frames_ctx) {
+		const AVHWFramesContext *fc =
+			(const AVHWFramesContext *)d->frame->hw_frames_ctx->data;
+		int w = d->frame->width, h = d->frame->height;
+		if (fc->width >= h && fc->width < w && fc->height >= w) {
+			p.width = fc->width;
+			p.height = w;
+			p.src_x = fc->width - h;
+			p.src_w = h;
+			p.src_h = w;
+		}
+	}
 	p.planes = layer->nb_planes < 4 ? layer->nb_planes : 4;
 	if (p.planes < 1)
 		return;

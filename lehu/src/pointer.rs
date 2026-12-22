@@ -43,6 +43,12 @@ impl Pointer {
         self.shown
     }
 
+    /// Where it points while it shows, for screens that draw it over
+    /// themselves.
+    pub fn place(&self) -> Option<(i32, i32)> {
+        self.at.filter(|_| self.shown)
+    }
+
     fn wanted(&self, enabled: bool, autohide: bool, now: u64) -> bool {
         enabled && self.at.is_some() && !(autohide && now >= self.last_ms + HIDE_MS)
     }

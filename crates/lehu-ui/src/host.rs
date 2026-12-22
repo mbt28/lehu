@@ -108,6 +108,8 @@ pub struct Media {
 /// The album art's size on the Media page: its longest side, in pixels.
 /// The picture is decoded to it once, so the page never scales it.
 pub const ART_SIZE: u32 = 160;
+/// The same on a wide panel's Media page (`crate::art_size` picks).
+pub const ART_SIZE_WIDE: u32 = 300;
 
 /// The album art as the Media page shows it: RGB at its shown size
 /// (`ART_SIZE` on its longest side), made off the loop's thread and handed
@@ -592,10 +594,28 @@ pub trait Host {
     fn map_has_position(&self) -> bool {
         false
     }
+    /// The largest Android Auto resolution the decoder takes (1 480p,
+    /// 2 720p, 3 1080p): Settings > Video offers up to it.
+    fn android_tiers(&self) -> u32 {
+        3
+    }
+    /// The resolution Auto means on this panel, within `android_tiers`.
+    fn android_auto_tier(&self) -> u32 {
+        1
+    }
+    /// The density Auto means on this panel at the resolution in force.
+    fn android_auto_dpi(&self) -> u32 {
+        120
+    }
     /// The display has a hardware cursor for the map's position arrow:
     /// Settings > Map offers it.
     fn map_cursor_available(&self) -> bool {
         false
+    }
+    /// The display can show the map: Home and Settings offer it. Not
+    /// where the screens have the display's only plane.
+    fn map_offered(&self) -> bool {
+        true
     }
     /// The display has a cursor plane to show a mouse pointer on:
     /// Settings > System offers the mouse.
@@ -644,6 +664,13 @@ pub trait Host {
     /// The destinations the last search found, the best first.
     fn map_destinations(&self) -> &[Destination] {
         &[]
+    }
+    /// The letters that may come next after the last search's text and
+    /// still find something, for Go to's keyboard to light only them: bit
+    /// n is the letter a + n. None to leave every key lit (nothing to tell
+    /// by, or a number typed).
+    fn map_next_letters(&self) -> Option<u32> {
+        None
     }
     /// There are places of this kind to find the nearest of.
     fn map_can_find(&self, _kind: Nearby) -> bool {

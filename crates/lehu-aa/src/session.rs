@@ -104,7 +104,7 @@ impl Gal {
         name: Arc<OnceLock<String>>,
         identity: Arc<OnceLock<String>>,
     ) -> Result<Gal, Error> {
-        let tls = Tls::new(config.force_chacha20).map_err(Error::Tls)?;
+        let tls = Tls::new(config.suites).map_err(Error::Tls)?;
         let outbox = Arc::new(Queue::new(OUTBOX_DEPTH));
         let mut m = Machine::new(
             config,
@@ -126,7 +126,22 @@ impl Gal {
             let outbox = Arc::clone(&outbox);
             thread::Builder::new()
                 .name("aa-process".into())
-                .spawn(move || process_loop(&*transport, &machine, &video, &outbox))
+                .spawn(move || {
+                    let param = libc::sched_param {
+                        sched_priority: PROCESS_FIFO,
+                    };
+                    // SAFETY: plain call on this thread's own handle; a
+                    // refusal (no RLIMIT_RTPRIO) leaves it as it was.
+                    let err = unsafe {
+                        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                    };
+                    if err == 0 {
+                        log::debug!("aa: aa-process SCHED_FIFO {PROCESS_FIFO}");
+                    } else {
+                        log::info!("aa: no realtime priority for aa-process (rtprio limit)");
+                    }
+                    process_loop(&*transport, &machine, &video, &outbox)
+                })
                 .map_err(Error::Thread)?
         };
         let writer = {
@@ -470,17 +485,35 @@ fn process_loop(
     log::info!("aa: session over");
 }
 
+/// The most one write carries: the frames of the messages that were
+/// waiting together go out as one, a write being a transfer on USB (a
+/// submit, a wait and a wake each) and a system call on TCP.
+const BATCH: usize = 16 * 1024;
+
+/// `SCHED_FIFO` priority of `aa-process`, when the kernel allows it: one
+/// above the video decode ([`DECODE_FIFO`]), far below the audio threads
+/// (10). The phone's sound comes through this thread; behind a decode
+/// thread with a priority of its own it came late and the music buffer ran
+/// low.
+const PROCESS_FIFO: i32 = DECODE_FIFO + 1;
+
+/// `SCHED_FIFO` priority for the video decoder of an Android Auto session.
+pub const DECODE_FIFO: i32 = 2;
+
 struct Writer<'a> {
     transport: &'a dyn Transport,
     machine: &'a Mutex<Machine>,
     plain: Vec<u8>,
     cipher: Vec<u8>,
     frame: Vec<u8>,
+    /// Frames not yet written.
+    batch: Vec<u8>,
 }
 
 impl Writer<'_> {
     /// Message id and body, encrypted as the class says, fragmented,
-    /// written. False when the link is gone.
+    /// into the batch; what the batch has no room for is written first.
+    /// False when the link is gone.
     fn send(&mut self, channel: u8, class: Class, msg_id: u16, head: &[u8], body: &[u8]) -> bool {
         self.plain.clear();
         self.plain.extend_from_slice(&msg_id.to_be_bytes());
@@ -504,11 +537,26 @@ impl Writer<'_> {
                 "aa: tx ch {channel} id {msg_id:#06x} wire {} bytes",
                 self.frame.len()
             );
-            if !self.transport.write_all(&self.frame) {
-                return false;
+            if !self.batch.is_empty() && self.batch.len() + self.frame.len() > BATCH {
+                let ok = self.transport.write_all(&self.batch);
+                self.batch.clear();
+                if !ok {
+                    return false;
+                }
             }
+            self.batch.extend_from_slice(&self.frame);
         }
         true
+    }
+
+    /// Write what the batch holds. False when the link is gone.
+    fn flush(&mut self) -> bool {
+        if self.batch.is_empty() {
+            return true;
+        }
+        let ok = self.transport.write_all(&self.batch);
+        self.batch.clear();
+        ok
     }
 }
 
@@ -524,6 +572,7 @@ fn write_loop(
         plain: Vec::with_capacity(machine::OUT_BODY + 2),
         cipher: Vec::with_capacity(machine::OUT_BODY + 64),
         frame: Vec::with_capacity(MAX_FRAME_PAYLOAD + 8),
+        batch: Vec::with_capacity(BATCH),
     };
     let mut mic_was_open = false;
     let mut closed = false;
@@ -547,8 +596,19 @@ fn write_loop(
         }
         mic_was_open = mic_open;
         let wait = due.min(if mic_open { MIC_WAIT_MS } else { IDLE_WAIT_MS });
-        let Some(work) = outbox.pop_wait(Duration::from_millis(wait)) else {
-            continue;
+        // What is waiting goes into the batch; the batch is written
+        // before the thread sleeps.
+        let work = match outbox.pop() {
+            Some(work) => work,
+            None => {
+                if !w.flush() {
+                    break;
+                }
+                let Some(work) = outbox.pop_wait(Duration::from_millis(wait)) else {
+                    continue;
+                };
+                work
+            }
         };
         match work {
             Work::Close => {
@@ -576,6 +636,8 @@ fn write_loop(
             }
         }
     }
+    // What was queued before the close still goes out (the goodbye).
+    w.flush();
     transport.close();
     if closed {
         log::info!("aa: link closed");

@@ -2,8 +2,11 @@
 // Copyright (C) 2026 Mehmet Tekbas
 //! The controller behind the screens: what FastCarPlay's slint_osd did.
 //!
-//! It owns the RGB565 frame Slint renders into and hands the rows that
-//! changed to a [`Surface`] (the DRM overlay plane). Touch and keys arrive
+//! It owns the RGB565 frame Slint renders into and hands the parts that
+//! changed to a [`Surface`] (the DRM overlay plane). For a panel mounted on
+//! its side the frame is the panel's and Slint draws the screens turned
+//! into it, in the one pass; everything else here is in the screens' own
+//! frame. Touch and keys arrive
 //! from any thread through [`Input`] and are dispatched here, on the loop
 //! thread, because Slint is single-threaded. Everything else it needs goes
 //! through [`Host`].
@@ -22,17 +25,23 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use lehu_core::rotate::Rotate;
 use lehu_core::settings::NightMode;
-use slint::platform::software_renderer::{MinimalSoftwareWindow, PhysicalRegion, Rgb565Pixel};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PhysicalRegion, RenderingRotation, RepaintBufferType, Rgb565Pixel,
+};
 use slint::platform::{Key, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, LogicalPosition, ModelRc, PhysicalPosition, PhysicalSize, Rgba8Pixel,
+    SharedPixelBuffer, SharedString, VecModel,
+};
 use toml::Value;
 
 use crate::host::{AudioOutput, CameraRequest, Destination, Host, MapSlot, NavCard};
 use crate::input::{Input, KEY_QUEUE, KeyEvent};
 use crate::{
     AppWindow, Bridge, BtRow, CameraPanel, CameraRow, DestRow, DeviceRow, MapBar, MapMenu,
-    NavCardBox, VolumeBar, platform, text,
+    NavCardBox, Screen, VolumeBar, platform, text,
 };
 
 mod audio;
@@ -54,6 +63,8 @@ mod rows;
 mod shots;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turned;
 mod update;
 mod wireless;
 
@@ -62,11 +73,54 @@ use dialog::{Ask, DialogText};
 use pick::Pick;
 use wireless::ApWrite;
 
-/// Where the rendered rows go: the overlay plane's buffer.
+/// Where what was rendered goes: the overlay plane's buffer.
 pub trait Surface {
-    /// Rows `y0..y1` of the frame changed; `pixels` holds exactly those rows,
-    /// full width, top row first. The destination is never read back.
-    fn write_rows(&mut self, y0: u32, y1: u32, pixels: &[Rgb565Pixel]);
+    /// `width` x `height` pixels at (`x`, `y`) of the frame changed, the
+    /// frame as the panel scans it (the screens turned in it where they
+    /// are). `pixels` starts at the first of them and ends at the last,
+    /// its rows `stride` pixels apart, as in the frame. The destination is
+    /// never read back.
+    fn write_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgb565Pixel],
+        stride: usize,
+    );
+}
+
+/// A part of the frame, `x0..x1` by `y0..y1` of its pixels; nothing while
+/// it has no width or no height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Part {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl Part {
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    /// The smallest part that holds both.
+    fn with(self, other: Part) -> Part {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Part {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
 }
 
 /// A window of the overlay plane, in display pixels.
@@ -107,6 +161,8 @@ const CAMERA_PANEL_MS: u64 = 5000;
 /// The plane is held for the camera's first frame at most this long (the
 /// loop releases it sooner, when the picture is up).
 const HOLD_MAX_MS: u64 = 2000;
+/// With no memory for the frame, it is asked for again this often.
+const FRAME_RETRY_MS: u64 = 250;
 /// Keyboard focus is only re-seeded for someone actually using a keyboard.
 const KEY_RECENT_MS: u64 = 10_000;
 /// A row picked in place stops this long after the last input.
@@ -186,14 +242,29 @@ type Actions = Rc<RefCell<VecDeque<Action>>>;
 pub struct Osd<H: Host> {
     ui: AppWindow,
     win: Rc<MinimalSoftwareWindow>,
-    /// The complete current frame; the renderer repaints only what changed.
+    /// The complete current frame, as the panel scans it; the renderer
+    /// repaints only what changed. Empty while nothing of the screens
+    /// shows (`rest`): the largest thing the screens hold, given back to
+    /// the system for as long as the phone's picture covers the panel.
     buffer: Vec<Rgb565Pixel>,
-    width: u32,
-    height: u32,
+    /// The frame was just made again and holds nothing: the next render
+    /// draws all of it.
+    fresh: bool,
+    /// There was no memory for the frame: when to try again.
+    frame_retry: Option<u64>,
+    /// The frame's row length and its rows: the screens' width and height,
+    /// the other way round where they are turned.
+    stride: u32,
+    lines: u32,
+    rotate: Rotate,
     input: Input,
     actions: Actions,
     /// The keys of one tick, copied out of the shared queue.
     keys: [KeyEvent; KEY_QUEUE],
+    /// The mouse pointer the screens draw over themselves: where it
+    /// points, and its tip's place in its picture.
+    pointer: Option<(i32, i32)>,
+    pointer_hot: (i32, i32),
     st: State<H>,
 }
 
@@ -237,11 +308,10 @@ struct State<H> {
     full_push: bool,
     /// The camera view coming up: the plane keeps the screen it has until
     /// the camera's first frame is under it (`release_held`); what is drawn
-    /// meanwhile -- rows held_y0..held_y1 -- is pushed then.
+    /// meanwhile -- `held_part` of the frame -- is pushed then.
     held: bool,
     held_since: u64,
-    held_y0: u32,
-    held_y1: u32,
+    held_part: Part,
     last_down: bool,
 
     // ── editor ──────────────────────────────────────────────────────────
@@ -268,12 +338,19 @@ struct State<H> {
     p_clock: Option<Option<u32>>,
     clock_due: u64,
     p_fps: Option<u32>,
+    p_resolution: Option<(i32, i32, u32)>,
+    /// The Density row as shown: the setting, and what auto comes to.
+    p_dpi: Option<(u32, u32)>,
     /// The hardware cursor rows as shown: there, on, the size's option.
     p_cursor: Option<(bool, bool, i32)>,
     /// The mouse rows as shown: there, on, auto-hide.
     p_mouse: Option<(bool, bool, bool)>,
     /// The While turning row's option, as shown.
     p_turning: Option<i32>,
+    /// The Screen size row as shown: its option and its line.
+    p_ui_size: Option<(i32, f32)>,
+    /// The panel's size, in its own pixels.
+    panel: (u32, u32),
     p_ssid: Last,
     p_pass: Last,
     p_bt_name: Last,
@@ -295,6 +372,11 @@ struct State<H> {
     focus_seed: bool,
     p_screen: i32,
     p_modal: bool,
+    /// The panel is a wide one (`crate::wide`): the screens are laid out
+    /// for it.
+    wide: bool,
+    /// The factor the screens are drawn at (`crate::scale`).
+    scale: f32,
     /// The held Backspace was pressed in the editor.
     erase_edits: bool,
     /// The row with the ring went away while its screen stayed: next tick,
@@ -395,6 +477,8 @@ struct State<H> {
     device_id: String,
     /// The Forget question's title ("Forget <name>?").
     device_ask: String,
+    /// The Bluetooth device Forget asks about.
+    bt_forget_id: String,
 
     // ── now playing and the navigation card ─────────────────────────────
     media_seen: bool,
@@ -460,6 +544,9 @@ struct State<H> {
     dest_typing: bool,
     dest_busy: bool,
     dest_error: bool,
+    /// The letters drawn faint on Go to's keyboard (bit n: a + n), as last
+    /// set.
+    dest_off: u32,
     /// Go to chooses Home or Work rather than going somewhere.
     dest_choose: Option<MapSlot>,
     /// The nearest of this kind are listed, in the recent ones' place.
@@ -543,8 +630,7 @@ impl<H: Host> State<H> {
             full_push: true,
             held: false,
             held_since: 0,
-            held_y0: 0,
-            held_y1: 0,
+            held_part: Part::default(),
             last_down: false,
             editing: -1,
             edit_buffer: String::with_capacity(64),
@@ -559,9 +645,13 @@ impl<H: Host> State<H> {
             p_clock: None,
             clock_due: 0,
             p_fps: None,
+            p_resolution: None,
+            p_dpi: None,
             p_cursor: None,
             p_mouse: None,
             p_turning: None,
+            p_ui_size: None,
+            panel: (800, 480),
             p_ssid: Last::default(),
             p_pass: Last::default(),
             p_bt_name: Last::default(),
@@ -575,6 +665,8 @@ impl<H: Host> State<H> {
             last_key_ms: 0,
             key_used: false,
             focus_seed: false,
+            wide: false,
+            scale: 1.0,
             p_screen: -1,
             p_modal: false,
             erase_edits: false,
@@ -636,6 +728,7 @@ impl<H: Host> State<H> {
             p_active_phone: Last::default(),
             device_id: String::new(),
             device_ask: String::new(),
+            bt_forget_id: String::new(),
             media_seen: false,
             p_media_gen: 0,
             p_media_available: false,
@@ -675,6 +768,7 @@ impl<H: Host> State<H> {
             dest_typing: false,
             dest_busy: false,
             dest_error: false,
+            dest_off: 0,
             dest_choose: None,
             dest_near: None,
             dest_rows: Rc::new(VecModel::default()),
@@ -739,6 +833,19 @@ impl<H: Host> State<H> {
     /// shown for them. Touch never shows it.
     fn keys_recent(&self) -> bool {
         self.key_used && self.now().saturating_sub(self.last_key_ms) < KEY_RECENT_MS
+    }
+
+    /// The row of Settings that opens `screen`, when it is one of its
+    /// sections.
+    fn section_row(screen: i32) -> Option<&'static str> {
+        match screen {
+            CONNECTION => Some("connection"),
+            AUDIO => Some("audio"),
+            VIDEO => Some("video"),
+            MAP_SETTINGS => Some("map"),
+            SYSTEM => Some("system"),
+            _ => None,
+        }
     }
 
     /// The screen Back goes to from `screen`; `None` at home.
@@ -929,7 +1036,20 @@ impl<H: Host> State<H> {
                 self.bt_seen = false; // re-pump bt-current now
             }
             Action::BtConnect(id, on) => self.host.bt_connect(id.as_str(), on),
-            Action::BtForget(id) => self.host.bt_forget(id.as_str()),
+            // Asked first: a remote forgotten may be the only way in.
+            Action::BtForget(id) => {
+                let name = self
+                    .host
+                    .bt_paired()
+                    .iter()
+                    .find(|d| d.id == id.as_str())
+                    .map_or("the device", |d| d.name.as_str());
+                self.device_ask = format!("Forget {name}?");
+                self.bt_forget_id.clear();
+                self.bt_forget_id.push_str(id.as_str());
+                self.system_ask = Ask::ForgetBt;
+                self.dialog_dirty = true;
+            }
             Action::DevicePress(id) => self.device_press(&bridge, id.as_str()),
             Action::MediaKey(key) => self.media_key(key),
             // Asked first: the head unit restarts.
@@ -1095,18 +1215,37 @@ fn wire(ui: &AppWindow, actions: &Actions) {
 impl<H: Host> Osd<H> {
     /// The screens, `width` x `height` pixels (the panel's size, from the
     /// display, never a constant), driving `host`. Slint's platform is set
-    /// for this thread here, once per process.
-    pub fn new(host: H, width: u32, height: u32) -> Result<Self, slint::PlatformError> {
+    /// for this thread here, once per process. `rotate`: the panel is on
+    /// its side, `height` x `width` as it scans, and the screens are drawn
+    /// turned into its frame; sizes and positions stay the screens' own.
+    pub fn new(
+        host: H,
+        width: u32,
+        height: u32,
+        rotate: Rotate,
+    ) -> Result<Self, slint::PlatformError> {
         if width == 0 || height == 0 {
             return Err(slint::PlatformError::Other(
                 "the screens need a size".into(),
             ));
         }
-        let (ui, win) = platform::create(width, height)?;
+        // The screens' size, as chosen when they start (a change applies
+        // the next time).
+        let scale = crate::scale(width, height, host.settings().display.ui_size);
+        let (ui, win) = platform::create(width, height, scale)?;
         let actions: Actions = Rc::new(RefCell::new(VecDeque::with_capacity(ACTIONS)));
-        let st = State::new(host);
+        let mut st = State::new(host);
+        st.wide = crate::wide(width, height, scale);
+        st.scale = scale;
+        st.panel = (width, height);
         wire(&ui, &actions);
         {
+            // The panel, before the first frame: the screens are drawn at
+            // `scale` and lay themselves out for what that leaves them.
+            let screen = ui.global::<Screen<'_>>();
+            screen.set_width(width as f32 / scale);
+            screen.set_height(height as f32 / scale);
+            screen.set_wide(st.wide);
             let bridge = ui.global::<Bridge<'_>>();
             bridge.set_editing(-1);
             bridge.set_camera_rows(ModelRc::from(st.cam_rows.clone()));
@@ -1117,16 +1256,27 @@ impl<H: Host> Osd<H> {
             bridge.set_dest_top(ModelRc::from(st.dest_top.clone()));
         }
         let pixels = width as usize * height as usize;
+        let (stride, lines) = rotate.size(width, height);
         log::info!(
-            "screens: {width}x{height} RGB565, {} KB frame",
-            (pixels * 2) / 1024
+            "screens: {width}x{height} RGB565 at {scale}x, {} KB frame{}",
+            (pixels * 2) / 1024,
+            match rotate {
+                Rotate::None => "",
+                Rotate::Right => ", turned 90 degrees",
+                Rotate::Left => ", turned 270 degrees",
+            }
         );
         Ok(Self {
             ui,
             win,
             buffer: vec![Rgb565Pixel::default(); pixels],
-            width,
-            height,
+            fresh: false,
+            frame_retry: None,
+            pointer: None,
+            pointer_hot: (0, 0),
+            stride,
+            lines,
+            rotate,
             input: Input::new(),
             actions,
             keys: [KeyEvent::default(); KEY_QUEUE],
@@ -1137,6 +1287,35 @@ impl<H: Host> Osd<H> {
     /// The input side, for the touch and key threads.
     pub fn input(&self) -> Input {
         self.input.clone()
+    }
+
+    /// The mouse pointer's picture, for a display that leaves the pointer
+    /// to the screens where they show: a square `size` a side, R G B A
+    /// with the alpha multiplied in, its tip at `hot`.
+    pub fn pointer_picture(&mut self, size: u32, hot: (i32, i32), pixels: &[u8]) {
+        if pixels.len() != (size * size * 4) as usize {
+            return;
+        }
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixels, size, size);
+        self.pointer_hot = hot;
+        self.ui
+            .global::<Bridge<'_>>()
+            .set_pointer_image(Image::from_rgba8_premultiplied(buffer));
+    }
+
+    /// The mouse pointer points at (`x`, `y`) of the screens, or does not
+    /// show. Drawn with the screens, so it is seen wherever they are.
+    pub fn set_pointer(&mut self, at: Option<(i32, i32)>) {
+        if self.pointer == at {
+            return;
+        }
+        self.pointer = at;
+        let bridge = self.ui.global::<Bridge<'_>>();
+        if let Some((x, y)) = at {
+            bridge.set_pointer_x(x - self.pointer_hot.0);
+            bridge.set_pointer_y(y - self.pointer_hot.1);
+        }
+        bridge.set_pointer_on(at.is_some());
     }
 
     /// The touch point, in display pixels (see [`Input::pointer`]).
@@ -1255,7 +1434,8 @@ impl<H: Host> Osd<H> {
     /// fit entirely between two ticks still delivers a press + release pair.
     fn pointer_events(&mut self) {
         let p = self.input.take_pointer();
-        let position = LogicalPosition::new(p.x as f32, p.y as f32);
+        // The touch is in the panel's pixels, the screens in their own.
+        let position = LogicalPosition::new(p.x as f32 / self.st.scale, p.y as f32 / self.st.scale);
         let window = self.ui.window();
         let st = &mut self.st;
         // The camera view with its column down: a touch only brings the
@@ -1285,29 +1465,101 @@ impl<H: Host> Osd<H> {
         st.last_down = p.down;
     }
 
-    /// Render what changed into the frame and push the changed rows.
+    /// The frame goes back to the system: nothing of the screens shows.
+    /// What changes meanwhile stays to be drawn; `wake` brings it back.
+    fn rest(&mut self) {
+        if self.buffer.capacity() != 0 {
+            // Far above the allocator's mmap threshold: unmapped at once.
+            self.buffer = Vec::new();
+        }
+    }
+
+    /// The frame, made again after `rest`. False when there is no memory
+    /// for it now: nothing is drawn, and it is tried again shortly.
+    fn wake(&mut self) -> bool {
+        if !self.buffer.is_empty() {
+            return true;
+        }
+        let now = self.st.now();
+        if self.frame_retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        let pixels = self.stride as usize * self.lines as usize;
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(pixels).is_err() {
+            if self.frame_retry.is_none() {
+                log::warn!(
+                    "screens: no memory for the {} KB frame; trying again",
+                    (pixels * 2) / 1024
+                );
+            }
+            self.frame_retry = Some(now + FRAME_RETRY_MS);
+            return false;
+        }
+        buffer.resize(pixels, Rgb565Pixel::default());
+        self.buffer = buffer;
+        self.frame_retry = None;
+        self.fresh = true;
+        WindowAdapter::request_redraw(&*self.win);
+        true
+    }
+
+    /// The frame's size in bytes as held now: 0 while it rests.
+    pub fn frame_bytes(&self) -> usize {
+        self.buffer.capacity() * std::mem::size_of::<Rgb565Pixel>()
+    }
+
+    /// Render what changed into the frame and push the changed parts.
     fn render(&mut self, over_video: bool, surface: &mut dyn Surface) -> bool {
+        // Video has the panel and no window of the screens is up over it
+        // (the volume bar, the camera's column, the map's bar): the frame
+        // is not needed until one is, or the screens come back.
+        if over_video && self.over_video().is_none() {
+            self.rest();
+            return false;
+        }
+        if !self.wake() {
+            return false;
+        }
         let st = &mut self.st;
         let now = st.now();
         // Held for the camera, at most this long and only on its view.
         if st.held && (st.p_screen != CAMERA || now - st.held_since >= HOLD_MAX_MS) {
             st.held = false;
         }
-        let flush_held = !st.held && st.held_y1 > st.held_y0;
+        let flush_held = !st.held && !st.held_part.is_empty();
         // Over video only the bar's window is up: a pending whole-frame
         // push waits for the screens (copying 750 KB here would be wasted).
         let full_push = st.full_push && !over_video;
 
         // The renderer runs when something is dirty or animating; a whole
-        // push or a flush of held rows runs it too, so the frame is current.
+        // push or a flush of what was held runs it too, so the frame is
+        // current.
         if full_push || flush_held || self.ui.window().has_active_animations() {
             WindowAdapter::request_redraw(&*self.win);
         }
-        let width = self.width as usize;
+        // Turned screens are drawn turned, straight into the panel's frame:
+        // its rows are the screens' columns, and the region the renderer
+        // gives back is the frame's too.
+        let stride = self.stride as usize;
+        let rotation = match self.rotate {
+            Rotate::None => RenderingRotation::NoRotation,
+            Rotate::Right => RenderingRotation::Rotate90,
+            Rotate::Left => RenderingRotation::Rotate270,
+        };
         let buffer = &mut self.buffer;
-        let mut region: Option<PhysicalRegion> = None;
+        let fresh = std::mem::take(&mut self.fresh);
+        let mut region = PhysicalRegion::default();
         let drawn = self.win.draw_if_needed(|renderer| {
-            region = Some(renderer.render(buffer, width));
+            renderer.set_rendering_rotation(rotation);
+            // A frame just made holds nothing: all of it is drawn, once.
+            if fresh {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            }
+            region = renderer.render(buffer, stride);
+            if fresh {
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
         });
         if !drawn {
             return false;
@@ -1316,38 +1568,42 @@ impl<H: Host> Osd<H> {
             st.full_push = false;
         }
 
-        let (mut y0, mut y1) = if full_push {
-            (0, self.height)
-        } else {
-            band(region.as_ref(), self.height)
+        let frame = Part {
+            x0: 0,
+            y0: 0,
+            x1: self.stride,
+            y1: self.lines,
         };
-        if st.held {
-            if st.held_y1 <= st.held_y0 {
-                st.held_y0 = y0;
-                st.held_y1 = y1;
-            } else if y1 > y0 {
-                st.held_y0 = st.held_y0.min(y0);
-                st.held_y1 = st.held_y1.max(y1);
-            }
-            return false;
-        }
-        if flush_held {
-            if y1 <= y0 {
-                y0 = st.held_y0;
-                y1 = st.held_y1;
+        if full_push || flush_held || st.held {
+            // One rectangle: the frame, or what was drawn now and while
+            // the plane was held.
+            let mut part = if full_push {
+                frame
             } else {
-                y0 = y0.min(st.held_y0);
-                y1 = y1.max(st.held_y1);
+                part(
+                    region.bounding_box_origin(),
+                    region.bounding_box_size(),
+                    frame,
+                )
+            };
+            if st.held {
+                st.held_part = st.held_part.with(part);
+                return false;
             }
-            st.held_y0 = 0;
-            st.held_y1 = 0;
+            if flush_held {
+                part = part.with(st.held_part);
+                st.held_part = Part::default();
+            }
+            return push(&self.buffer, stride, part, surface);
         }
-        if y1 <= y0 {
-            return false; // nothing actually changed
+        // The rectangles that were drawn, each by itself: a small change is
+        // a small copy, also where the screens' rows are the frame's
+        // columns and a band of rows would be the whole of it.
+        let mut pushed = false;
+        for (at, size) in region.iter() {
+            pushed |= push(&self.buffer, stride, part(at, size, frame), surface);
         }
-        let rows = &self.buffer[y0 as usize * width..y1 as usize * width];
-        surface.write_rows(y0, y1, rows);
-        true
+        pushed // false: nothing actually changed
     }
 
     /// What to show over live video right now -- the camera view's settings
@@ -1362,6 +1618,7 @@ impl<H: Host> Osd<H> {
         if st.p_screen == CAMERA && st.panel_up {
             let panel = self.ui.global::<CameraPanel<'_>>();
             return Some(rect(
+                st.scale,
                 panel.get_x(),
                 panel.get_y(),
                 panel.get_width(),
@@ -1371,20 +1628,24 @@ impl<H: Host> Osd<H> {
         // A change the next tick has not pumped yet brings the bar up too.
         let pending = st.volume_seen && st.host.volume_generation() != st.p_volume_gen;
         let bar_up = pending || (st.volume_bar && st.now() < st.volume_bar_until);
-        // The map's menu, the bar's keys at its foot; else its bar, while
-        // the volume bar is not up.
-        if st.p_screen == MAP && st.map_menu && !bar_up {
+        // The map's menu, the bar's keys at its foot, while the volume bar
+        // is not up; else its bar, where the volume bar shows too (on a
+        // wide panel the bar is the side panel beside the map, never off).
+        let bar_up_here = bar_up && !st.wide;
+        if st.p_screen == MAP && st.map_menu && !bar_up_here {
             let menu = self.ui.global::<MapMenu<'_>>();
             return Some(rect(
+                st.scale,
                 menu.get_x(),
                 menu.get_y(),
                 menu.get_width(),
                 menu.get_height(),
             ));
         }
-        if st.p_screen == MAP && !bar_up {
+        if st.p_screen == MAP {
             let bar = self.ui.global::<MapBar<'_>>();
             return Some(rect(
+                st.scale,
                 bar.get_x(),
                 bar.get_y(),
                 bar.get_width(),
@@ -1400,6 +1661,7 @@ impl<H: Host> Osd<H> {
             {
                 let card = self.ui.global::<NavCardBox<'_>>();
                 return Some(rect(
+                    st.scale,
                     card.get_x(),
                     card.get_y(),
                     card.get_width(),
@@ -1410,6 +1672,7 @@ impl<H: Host> Osd<H> {
         }
         let bar = self.ui.global::<VolumeBar<'_>>();
         Some(rect(
+            st.scale,
             bar.get_x(),
             bar.get_y(),
             bar.get_width(),
@@ -1442,6 +1705,8 @@ impl<H: Host> Osd<H> {
             (st.flash_until != 0 && st.flash_until != u64::MAX).then_some(st.flash_until),
             // The clock's next minute, while it shows the time.
             matches!(st.p_clock, Some(Some(_))).then_some(st.clock_due),
+            // The frame there was no memory for.
+            self.frame_retry,
         ]
         .into_iter()
         .flatten()
@@ -1472,25 +1737,53 @@ impl<H: Host> Drop for Osd<H> {
     }
 }
 
-/// The rows a render touched, clamped to the frame; empty as (height, 0).
-fn band(region: Option<&PhysicalRegion>, height: u32) -> (u32, u32) {
-    let Some(region) = region else {
-        return (height, 0);
+/// A rectangle a render touched, clamped to the frame.
+fn part(at: PhysicalPosition, size: PhysicalSize, frame: Part) -> Part {
+    let edge = |from: i32, len: u32, end: u32| {
+        let from = i64::from(from);
+        let to = from + i64::from(len);
+        // Both lie in 0..=end, a u32, after the clamps.
+        (
+            from.clamp(0, i64::from(end)) as u32,
+            to.clamp(0, i64::from(end)) as u32,
+        )
     };
-    let size = region.bounding_box_size();
-    if size.width == 0 || size.height == 0 {
-        return (height, 0);
-    }
-    let y0 = region.bounding_box_origin().y.max(0) as u32;
-    (y0.min(height), (y0 + size.height).min(height))
+    let (x0, x1) = edge(at.x, size.width, frame.x1);
+    let (y0, y1) = edge(at.y, size.height, frame.y1);
+    Part { x0, y0, x1, y1 }
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+/// `part` of the frame `buffer`, its rows `stride` apart, to the surface;
+/// false when there is nothing of it.
+fn push(buffer: &[Rgb565Pixel], stride: usize, part: Part, surface: &mut dyn Surface) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    let first = part.y0 as usize * stride + part.x0 as usize;
+    let end = (part.y1 as usize - 1) * stride + part.x1 as usize;
+    surface.write_rect(
+        part.x0,
+        part.y0,
+        part.x1 - part.x0,
+        part.y1 - part.y0,
+        &buffer[first..end],
+        stride,
+    );
+    true
+}
+
+/// A rectangle of the screens, at `scale`, as the panel's pixels it
+/// covers (outward to whole pixels).
+fn rect(scale: f32, x: f32, y: f32, width: f32, height: f32) -> Rect {
+    let x0 = (x * scale).floor().max(0.0);
+    let y0 = (y * scale).floor().max(0.0);
+    let x1 = ((x + width) * scale).ceil().max(x0);
+    let y1 = ((y + height) * scale).ceil().max(y0);
     Rect {
-        x: x.max(0.0) as u32,
-        y: y.max(0.0) as u32,
-        width: width.max(0.0) as u32,
-        height: height.max(0.0) as u32,
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
     }
 }
 

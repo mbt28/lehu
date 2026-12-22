@@ -652,14 +652,96 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
 pub struct Offer {
     /// 1 = 800x480, 2 = 1280x720, 3 = 1920x1080; the only sizes the
     /// protocol knows, as its video configuration carries an enum, not a
-    /// width and height.
+    /// width and height. 0, the setting's auto, until `fit` has chosen
+    /// one for the panel (`auto_tier`).
     pub resolution: u32,
+    /// The largest tier the board's video memory carries
+    /// (`android-auto.max-resolution`): auto and a chosen tier stop at it.
+    pub max_resolution: u32,
     /// One video configuration each, in this order; the phone picks one.
     pub codecs: [Option<Codec>; 2],
     pub fps: u32,
+    /// The density the phone lays its screens out for; 0, the setting's
+    /// auto, takes it from the panel's physical size (`density`).
     pub dpi: u32,
     pub left_hand_drive: bool,
     pub max_unacked: u32,
+    /// The panel's size as the user sees it, when there is one. The tiers
+    /// are near 16:9; on a panel much wider or taller the phone is given
+    /// margins, draws into the middle of the picture, and only that part
+    /// is shown (`margins`, `content`).
+    pub panel: Option<(u32, u32)>,
+    /// The panel's physical size in millimetres, as the user sees it,
+    /// when the display says it: what the density's auto goes by.
+    pub panel_mm: Option<(u32, u32)>,
+}
+
+/// The density sent when auto has no physical size to go by: what was
+/// always sent.
+pub const DPI_UNKNOWN: u32 = 120;
+
+/// The densities auto stays within, whatever a display claims.
+const DPI_RANGE: (u32, u32) = (80, 400);
+
+/// The density of `content` pixels drawn across a panel of `mm`: pixels
+/// per inch along the diagonal. `None` without a physical size.
+pub fn dpi_of(content: (u32, u32), mm: Option<(u32, u32)>) -> Option<u32> {
+    let (w_mm, h_mm) = mm.filter(|&(w, h)| w > 0 && h > 0)?;
+    let diagonal = |w: u32, h: u32| f64::from(w).hypot(f64::from(h));
+    let dpi = diagonal(content.0, content.1) * 25.4 / diagonal(w_mm, h_mm);
+    Some((dpi.round() as u32).clamp(DPI_RANGE.0, DPI_RANGE.1))
+}
+
+/// The margins (width, height) sent for a tier on a panel: the phone
+/// draws into the tier's size less the margins, centred. A tier that
+/// covers the panel both ways gets what it has over the panel on each
+/// side, so the phone draws the panel's own pixels and nothing is scaled.
+/// Otherwise the margins give the picture the panel's shape:
+/// a panel wider than the tier loses height, a taller one width. None for
+/// a panel within a tenth of the tier's shape (16:9 on 800x480 is 7 % off
+/// and is stretched, as it always was). Multiples of four, so the content
+/// starts on an even row and column of the picture.
+fn margins_for(tier: u32, panel: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((pw, ph)) = panel.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (0, 0);
+    };
+    let (tw, th) = tier_size(tier);
+    let (pw, ph, tw, th) = (u64::from(pw), u64::from(ph), u64::from(tw), u64::from(th));
+    // The shapes, cross-multiplied: pw / ph against tw / th.
+    let (panel_shape, tier_shape) = (pw * th, tw * ph);
+    // `side` less the content's share of it, never more than three quarters.
+    let margin = |side: u64, content: u64| {
+        let m = (side.saturating_sub(content) + 2) / 4 * 4;
+        m.min(side * 3 / 4 / 4 * 4) as u32
+    };
+    if tw >= pw && th >= ph {
+        // Rounded down, so the content is never smaller than the panel.
+        let over =
+            |side: u64, panel: u64| ((side - panel) / 4 * 4).min(side * 3 / 4 / 4 * 4) as u32;
+        (over(tw, pw), over(th, ph))
+    } else if panel_shape * 10 > tier_shape * 11 {
+        (0, margin(th, (tw * ph + pw / 2) / pw))
+    } else if tier_shape * 10 > panel_shape * 11 {
+        (margin(tw, (th * pw + ph / 2) / ph), 0)
+    } else {
+        (0, 0)
+    }
+}
+
+/// What the resolution setting's auto means on a panel: the smallest tier
+/// that covers the panel both ways (its content area is then the panel's
+/// own size), the largest when none does. 480p without a panel.
+pub fn auto_tier(panel: Option<(u32, u32)>) -> u32 {
+    let Some((pw, ph)) = panel else {
+        return 1;
+    };
+    (1..=3)
+        .find(|&tier| {
+            let (w, h) = tier_size(tier);
+            let (mw, mh) = margins_for(tier, panel);
+            w - mw >= pw && h - mh >= ph
+        })
+        .unwrap_or(3)
 }
 
 /// The pixel size of a resolution tier.
@@ -689,18 +771,51 @@ pub fn codec_of(codec_type: i32) -> Option<Codec> {
 }
 
 impl Offer {
-    /// The pixel size behind the resolution setting, which is also the
-    /// touch coordinate space.
+    /// The pixel size behind the resolution setting: the picture the
+    /// phone sends.
     pub fn size(&self) -> (u32, u32) {
-        tier_size(self.resolution)
+        tier_size(self.resolution_type() as u32)
+    }
+
+    /// The width and height margins sent with the video configuration;
+    /// (0, 0) unless the panel's shape is far from the picture's.
+    pub fn margins(&self) -> (u32, u32) {
+        margins_for(self.resolution_type() as u32, self.panel)
+    }
+
+    /// The part of the picture the phone draws into, and the part shown:
+    /// x, y, width, height. All of it without margins.
+    pub fn content(&self) -> (u32, u32, u32, u32) {
+        let (w, h) = self.size();
+        let (mw, mh) = self.margins();
+        (mw / 2, mh / 2, w - mw, h - mh)
+    }
+
+    /// The size the touchscreen is announced with and touches are sent
+    /// in: the content area's own pixels, from its top left (as phones
+    /// take it, tried on a 1600x600 panel). The picture's without margins.
+    pub fn touchscreen(&self) -> (u32, u32) {
+        let (_, _, w, h) = self.content();
+        (w, h)
+    }
+
+    /// The density sent: the setting's, or with auto (0) the content
+    /// area's pixels over the panel's physical size, so the phone's
+    /// screens come out at their designed size whatever the resolution.
+    pub fn density(&self) -> u32 {
+        if self.dpi > 0 {
+            return self.dpi;
+        }
+        let (_, _, w, h) = self.content();
+        dpi_of((w, h), self.panel_mm).unwrap_or(DPI_UNKNOWN)
     }
 
     fn resolution_type(&self) -> i32 {
-        match self.resolution {
-            3 => 3,
-            2 => 2,
-            _ => 1,
-        }
+        let tier = match self.resolution {
+            tier @ 1..=3 => tier,
+            _ => auto_tier(self.panel),
+        };
+        tier.min(self.max_resolution.clamp(1, 3)) as i32
     }
 
     /// The codecs offered, in order.
@@ -718,26 +833,14 @@ impl Offer {
     }
 
     /// Fit the video to what the system decodes: the codecs from the
-    /// probe and `display.codec`, and the resolution setting lowered to
-    /// the largest tier every offered decoder takes. A codec offered with
+    /// probe and `display.codec`, and the resolution setting (auto: the
+    /// panel's tier) lowered to the largest tier every offered decoder
+    /// takes. A codec offered with
     /// no decoder behind it (H.264 as the baseline) holds nothing down.
     pub fn fit(&mut self, caps: &Caps, wanted: VideoCodec) {
-        let mut list = lehu_video::android_codecs(caps, wanted);
-        // A decoder that cannot take the smallest tier is none here.
-        list.retain(|&c| !caps.has(c) || caps.fits(c, 800, 480));
-        if list.is_empty() {
-            list.push(Codec::H264);
-        }
+        let list = decodable(caps, wanted);
         let asked = self.resolution_type() as u32;
-        let mut tier = asked;
-        while tier > 1
-            && list.iter().any(|&c| {
-                let (w, h) = tier_size(tier);
-                caps.has(c) && !caps.fits(c, w, h)
-            })
-        {
-            tier -= 1;
-        }
+        let tier = lowered(caps, &list, asked);
         if tier != asked {
             let (aw, ah) = tier_size(asked);
             let (w, h) = tier_size(tier);
@@ -746,6 +849,37 @@ impl Offer {
         self.resolution = tier;
         self.codecs = [list.first().copied(), list.get(1).copied()];
     }
+
+    /// The largest resolution tier `fit` leaves standing on this system
+    /// for a board held to `max_resolution`: what the screens offer.
+    pub fn largest_tier(caps: &Caps, wanted: VideoCodec, max_resolution: u32) -> u32 {
+        lowered(caps, &decodable(caps, wanted), max_resolution.clamp(1, 3))
+    }
+}
+
+/// The codecs to offer, in order: never none.
+fn decodable(caps: &Caps, wanted: VideoCodec) -> Vec<Codec> {
+    let mut list = lehu_video::android_codecs(caps, wanted);
+    // A decoder that cannot take the smallest tier is none here.
+    list.retain(|&c| !caps.has(c) || caps.fits(c, 800, 480));
+    if list.is_empty() {
+        list.push(Codec::H264);
+    }
+    list
+}
+
+/// `asked` lowered to the largest tier every decoder behind `list` takes.
+fn lowered(caps: &Caps, list: &[Codec], asked: u32) -> u32 {
+    let mut tier = asked;
+    while tier > 1
+        && list.iter().any(|&c| {
+            let (w, h) = tier_size(tier);
+            caps.has(c) && !caps.fits(c, w, h)
+        })
+    {
+        tier -= 1;
+    }
+    tier
 }
 
 fn audio_sink(id: u8, stream: i32, rate: u32, channels: u32) -> Service {
@@ -774,7 +908,8 @@ fn audio_sink(id: u8, stream: i32, rate: u32, channels: u32) -> Service {
 /// status services, the identification and the ping cadence (some phones
 /// reject a response without a connection configuration).
 pub fn service_discovery_response(offer: &Offer) -> ServiceDiscoveryResponse {
-    let (width, height) = offer.size();
+    let (width, height) = offer.touchscreen();
+    let (width_margin, height_margin) = offer.margins();
     let channels = vec![
         Service {
             id: i32::from(CH_SENSOR),
@@ -801,9 +936,9 @@ pub fn service_discovery_response(offer: &Offer) -> ServiceDiscoveryResponse {
                     .map(|c| VideoConfiguration {
                         codec_resolution: Some(offer.resolution_type()),
                         frame_rate: Some(if offer.fps == 60 { FPS_60 } else { FPS_30 }),
-                        width_margin: Some(0),
-                        height_margin: Some(0),
-                        density: Some(offer.dpi),
+                        width_margin: Some(width_margin),
+                        height_margin: Some(height_margin),
+                        density: Some(offer.density()),
                         pixel_aspect_ratio_e4: Some(10000),
                         // The phone maps each configuration to a codec
                         // through this; without it the configuration is
@@ -948,8 +1083,209 @@ mod tests {
         assert_eq!(bytes_field(&[0x22, 0xff, 0xff, 0xff, 0xff, 0x0f], 4), None);
     }
 
+    fn on_panel(resolution: u32, panel: (u32, u32)) -> Offer {
+        Offer {
+            resolution,
+            panel: Some(panel),
+            ..offer()
+        }
+    }
+
+    #[test]
+    fn a_panel_of_another_shape_gets_the_middle_of_the_picture() {
+        // 8:3, 1600x600: the height is given up, in every tier.
+        for (tier, margins, content) in [
+            (1, (0, 180), (0, 90, 800, 300)),
+            (2, (0, 240), (0, 120, 1280, 480)),
+            // It covers the panel: the panel's own pixels.
+            (3, (320, 480), (160, 240, 1600, 600)),
+        ] {
+            let o = on_panel(tier, (1600, 600));
+            assert_eq!(
+                (o.margins(), o.content()),
+                (margins, content),
+                "tier {tier}"
+            );
+            // Touch in the content's own pixels, announced that size.
+            let (_, _, w, h) = content;
+            assert_eq!(o.touchscreen(), (w, h));
+            let sdr = service_discovery_response(&o);
+            let touch = &sdr.channels[6]
+                .input_source_service
+                .as_ref()
+                .unwrap()
+                .touchscreen[0];
+            assert_eq!((touch.width, touch.height), (w as i32, h as i32));
+            for c in &video(&sdr).video_configs {
+                assert_eq!(
+                    (c.width_margin, c.height_margin),
+                    (Some(margins.0), Some(margins.1))
+                );
+                assert_eq!(c.pixel_aspect_ratio_e4, Some(10000));
+            }
+        }
+        // A taller panel gives up width: 4:3 at 720p shows 960x720.
+        let o = on_panel(2, (1024, 768));
+        assert_eq!((o.margins(), o.content()), ((320, 0), (160, 0, 960, 720)));
+        // Rounded to four, so the content starts on an even pixel.
+        let o = on_panel(1, (1000, 300));
+        assert_eq!((o.margins(), o.content()), ((0, 240), (0, 120, 800, 240)));
+        let o = on_panel(1, (997, 413));
+        assert_eq!(o.margins().1 % 4, 0);
+        // Never more than three quarters, whatever the panel.
+        assert_eq!(on_panel(1, (4000, 100)).margins(), (0, 360));
+        assert_eq!(on_panel(1, (0, 0)).margins(), (0, 0));
+        // A covering tier leaves the panel's own size, whatever the shape.
+        let o = on_panel(2, (1024, 600));
+        assert_eq!(
+            (o.margins(), o.content()),
+            ((256, 120), (128, 60, 1024, 600))
+        );
+        let o = on_panel(3, (1280, 720));
+        assert_eq!(o.content(), (320, 180, 1280, 720));
+        assert_eq!(on_panel(2, (1280, 720)).margins(), (0, 0));
+        assert_eq!(on_panel(1, (480, 272)).content(), (160, 104, 480, 272));
+    }
+
+    #[test]
+    fn auto_density_is_the_content_over_the_panels_physical_size() {
+        // The 7 inch 800x480 panel, 154 x 86 mm: 134 dpi.
+        let mut o = on_panel(1, (800, 480));
+        o.dpi = 0;
+        assert_eq!(o.density(), DPI_UNKNOWN, "no physical size");
+        o.panel_mm = Some((154, 86));
+        assert_eq!(o.density(), 134);
+        // A 1600x600 panel of 181 x 68 mm: its own pixels at 1080p, and
+        // fewer of them across the same glass at 720p.
+        let mut o = on_panel(3, (1600, 600));
+        o.dpi = 0;
+        o.panel_mm = Some((181, 68));
+        assert_eq!((o.content().2, o.density()), (1600, 224));
+        o.resolution = 2;
+        assert_eq!((o.content().2, o.density()), (1280, 180));
+        // It is what the phone is sent.
+        let sdr = service_discovery_response(&o);
+        assert_eq!(video(&sdr).video_configs[0].density, Some(180));
+        // A chosen density stands, and a display's nonsense is held in.
+        o.dpi = 160;
+        assert_eq!(o.density(), 160);
+        o.dpi = 0;
+        o.panel_mm = Some((0, 68));
+        assert_eq!(o.density(), DPI_UNKNOWN);
+        o.panel_mm = Some((3, 2));
+        assert_eq!(o.density(), 400);
+        o.panel_mm = Some((5000, 3000));
+        assert_eq!(o.density(), 80);
+    }
+
+    #[test]
+    fn auto_is_the_smallest_tier_that_covers_the_panel() {
+        for (panel, tier) in [
+            ((800, 480), 1),
+            ((1024, 600), 2),
+            ((1280, 720), 2),
+            // 720p shows 1280x480 there, 1080p the panel's 1600x600.
+            ((1600, 600), 3),
+            ((1920, 1080), 3),
+            // Nothing covers it: the largest.
+            ((3840, 2160), 3),
+            ((480, 272), 1),
+            // 480p with a 240 margin: the panel's 800x240.
+            ((800, 240), 1),
+        ] {
+            assert_eq!(auto_tier(Some(panel)), tier, "{panel:?}");
+        }
+        assert_eq!(auto_tier(None), 1);
+        let o = on_panel(0, (800, 240));
+        assert_eq!((o.margins(), o.content()), ((0, 240), (0, 120, 800, 240)));
+        // Chosen by `fit`, and lowered by it as any choice is.
+        let f1c = decoders(&[(lehu_video::Format::H264, Some((1920, 1088)))]);
+        let mut o = on_panel(0, (1600, 600));
+        assert_eq!((o.size(), o.margins()), ((1920, 1080), (320, 480)));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (3, (160, 240, 1600, 600)));
+        let small = decoders(&[(lehu_video::Format::H264, Some((1280, 720)))]);
+        let mut o = on_panel(0, (1600, 600));
+        o.fit(&small, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (2, (0, 120, 1280, 480)));
+        let mut o = on_panel(0, (800, 480));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.margins()), (1, (0, 0)));
+    }
+
+    #[test]
+    fn the_boards_largest_resolution_holds_auto_and_a_chosen_one() {
+        let f1c = decoders(&[(lehu_video::Format::H264, Some((1920, 1088)))]);
+        let held = |resolution, max_resolution, panel| Offer {
+            max_resolution,
+            ..on_panel(resolution, panel)
+        };
+        // Auto on 1600x600 is 1080p; a board held to 720p gets 720p and
+        // its margins, before and after `fit`.
+        let mut o = held(0, 2, (1600, 600));
+        assert_eq!((o.size(), o.margins()), ((1280, 720), (0, 240)));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (2, (0, 120, 1280, 480)));
+        let sdr = service_discovery_response(&o);
+        assert_eq!(video(&sdr).video_configs[0].codec_resolution, Some(2));
+        // A chosen size above it is applied as the largest.
+        let mut o = held(3, 2, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 2);
+        let mut o = held(3, 1, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!((o.resolution, o.content()), (1, (0, 90, 800, 300)));
+        // One below it is left alone, and so is auto when it is lower.
+        let mut o = held(1, 2, (1600, 600));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        let mut o = held(0, 2, (800, 480));
+        o.fit(&f1c, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        // The decoder's limit still lowers what the board allows.
+        let small = decoders(&[(lehu_video::Format::H264, Some((800, 480)))]);
+        let mut o = held(0, 2, (1600, 600));
+        o.fit(&small, VideoCodec::Auto);
+        assert_eq!(o.resolution, 1);
+        // Out of range reads as the nearest.
+        assert_eq!(held(3, 0, (1600, 600)).size(), (800, 480));
+        assert_eq!(held(3, 9, (1600, 600)).size(), (1920, 1080));
+    }
+
+    #[test]
+    fn a_panel_near_the_pictures_shape_is_offered_what_it_always_was() {
+        for tier in 1..=3 {
+            let plain = Offer {
+                resolution: tier,
+                ..offer()
+            };
+            let mut want = [0u8; 1024];
+            let n = encode_into(&service_discovery_response(&plain), &mut want).expect("fits");
+            for panel in [(800, 480), (1024, 600), (1280, 720), (1920, 1080)] {
+                let o = on_panel(tier, panel);
+                // A larger tier than the panel shows the panel's own size.
+                let (tw, th) = o.size();
+                if tw >= panel.0 && th >= panel.1 && (tw, th) != panel {
+                    assert_eq!(o.content().2, panel.0, "{panel:?} tier {tier}");
+                    assert_eq!(o.content().3, panel.1, "{panel:?} tier {tier}");
+                    continue;
+                }
+                assert_eq!(o.margins(), (0, 0), "{panel:?} tier {tier}");
+                let (w, h) = o.size();
+                assert_eq!(o.content(), (0, 0, w, h));
+                assert_eq!(o.touchscreen(), (w, h));
+                let mut got = [0u8; 1024];
+                let m = encode_into(&service_discovery_response(&o), &mut got).expect("fits");
+                assert_eq!(got[..m], want[..n], "{panel:?} tier {tier}");
+            }
+        }
+    }
+
     fn offer() -> Offer {
         Offer {
+            panel: None,
+            panel_mm: None,
+            max_resolution: 3,
             resolution: 1,
             codecs: [Some(Codec::H264), None],
             fps: 30,
@@ -1075,6 +1411,14 @@ mod tests {
         let mut o = offer();
         o.fit(&f1c, VideoCodec::Auto);
         assert_eq!(o.resolution, 1);
+        // What the screens offer: the largest tier left standing.
+        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto, 3), 3);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 3), 2);
+        assert_eq!(Offer::largest_tier(&Caps::none(), VideoCodec::Auto, 3), 3);
+        // A board held lower offers no more, and the decoder still counts.
+        assert_eq!(Offer::largest_tier(&f1c, VideoCodec::Auto, 2), 2);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 1), 1);
+        assert_eq!(Offer::largest_tier(&small, VideoCodec::Auto, 3), 2);
 
         // HEVC only (a Pi 5): H.265 offered first, H.264 kept last.
         let pi5 = decoders(&[(Format::Hevc, Some((4096, 4096)))]);

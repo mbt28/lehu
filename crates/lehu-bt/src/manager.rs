@@ -27,7 +27,7 @@ use std::thread::{self, JoinHandle};
 use lehu_core::clock;
 use lehu_core::poll::Wake;
 use lehu_core::queue::Queue;
-use lehu_core::settings::Bluetooth;
+use lehu_core::settings::{Bluetooth, BluetoothBackend};
 
 use crate::bus::{Bus, IFACE_DBUS, IFACE_LOCAL, IFACE_OM, IFACE_PROPS, Incoming, Message};
 use crate::device::{self, Address, Known, is_hid_uuid, random_pin, six_digits};
@@ -157,9 +157,9 @@ pub(crate) enum Command {
 
 /// The queue the manager thread drains, and its wake.
 pub(crate) struct Commands {
-    queue: Queue<Command>,
-    wake: Wake,
-    running: AtomicBool,
+    pub(crate) queue: Queue<Command>,
+    pub(crate) wake: Wake,
+    pub(crate) running: AtomicBool,
 }
 
 impl Commands {
@@ -179,10 +179,10 @@ impl Commands {
 }
 
 /// What the manager thread publishes.
-struct Published {
-    generation: AtomicU32,
-    snapshot: Mutex<Snapshot>,
-    adapter: Mutex<Option<Address>>,
+pub(crate) struct Published {
+    pub(crate) generation: AtomicU32,
+    pub(crate) snapshot: Mutex<Snapshot>,
+    pub(crate) adapter: Mutex<Option<Address>>,
 }
 
 /// The adapter's address, readable from any thread at any time: a protocol
@@ -215,6 +215,9 @@ impl Manager {
     /// Start the thread: it opens the bus when there is one, registers the
     /// agent and seeds the device cache. `sink` is called on the manager
     /// thread. Fails only when the thread or its wake cannot be made.
+    ///
+    /// With `backend = "btlink"` the thread speaks to the btlink daemon
+    /// instead (`crate::btlink`); everything else here is the same.
     pub fn start(
         settings: &Bluetooth,
         sink: impl FnMut(BtEvent) + Send + 'static,
@@ -228,18 +231,33 @@ impl Manager {
             generation: AtomicU32::new(0),
             snapshot: Mutex::new(Snapshot {
                 summary: "Off".into(),
-                scan_allowed: true,
+                // btlink has no input devices to search for.
+                scan_allowed: settings.backend == BluetoothBackend::Bluez,
                 ..Default::default()
             }),
             adapter: Mutex::new(None),
         });
         let name = settings.name.clone();
+        let backend = settings.backend;
+        let btlink_dir = settings.btlink_dir.clone();
         let thread = {
             let commands = Arc::clone(&commands);
             let published = Arc::clone(&published);
             thread::Builder::new()
                 .name("bt-manager".into())
-                .spawn(move || State::new(name, commands, published, Box::new(sink)).run())?
+                .spawn(move || match backend {
+                    BluetoothBackend::Bluez => {
+                        State::new(name, commands, published, Box::new(sink)).run()
+                    }
+                    BluetoothBackend::Btlink => crate::btlink::Btlink::new(
+                        name,
+                        btlink_dir.into(),
+                        commands,
+                        published,
+                        Box::new(sink),
+                    )
+                    .run(),
+                })?
         };
         Ok(Manager {
             commands,

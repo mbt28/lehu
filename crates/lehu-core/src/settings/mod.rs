@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
+pub use crate::rotate::Rotate;
+
 // ── Schema ────────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -66,6 +68,36 @@ pub enum RouteBy {
     Fastest,
     /// The least distance.
     Shortest,
+}
+
+/// How large the screens are drawn (Settings > Video > Screen size): one
+/// factor for everything, text and keys too. Auto takes the largest that
+/// the panel fits, so a denser panel gets larger screens rather than
+/// smaller ones; a size the panel can't fit is taken down to one it can.
+/// Read when LEHU starts.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiSize {
+    #[default]
+    Auto,
+    /// 1:1, as laid out for 800 x 480 (1600 x 600 wide).
+    Normal,
+    /// A quarter larger.
+    Large,
+    /// Half as large again.
+    Larger,
+}
+
+impl UiSize {
+    /// The factor asked for; None for Auto.
+    pub fn factor(self) -> Option<f32> {
+        match self {
+            UiSize::Auto => None,
+            UiSize::Normal => Some(1.0),
+            UiSize::Large => Some(1.25),
+            UiSize::Larger => Some(1.5),
+        }
+    }
 }
 
 /// The position arrow's size on the display's hardware cursor.
@@ -117,6 +149,28 @@ pub enum VideoCodec {
     Hevc,
 }
 
+/// The cipher offered to an Android phone for the TLS session, of which
+/// the phone takes its pick. `Auto` follows the hardware: AES-GCM first
+/// where the CPU has AES and carry-less multiply instructions (ChaCha20
+/// still offered); where it has not but the kernel has a crypto engine's
+/// AES behind its sockets, the AES-CBC suites the engine carries first,
+/// then ChaCha20; ChaCha20-Poly1305 alone otherwise, since AES-GCM in
+/// software costs four times as much.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cipher {
+    Auto,
+    /// ChaCha20-Poly1305 alone, whatever the CPU has.
+    Chacha20,
+    /// AES-GCM first and everything else after it, whatever the CPU has:
+    /// for a phone that refuses ChaCha20.
+    Aes,
+    /// The AES-CBC suites first, their AES through the kernel's sockets
+    /// whatever driver is behind them, then ChaCha20: to try that path
+    /// on a kernel that has only its software.
+    Engine,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct Display {
@@ -125,11 +179,22 @@ pub struct Display {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// The panel's physical size in millimetres, as the user sees it, for
+    /// a display that reports none (or a wrong one): what the phones'
+    /// densities go by. The image's to set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<u32>,
     pub fps: u32,
     pub video_path: VideoPath,
     pub codec: VideoCodec,
+    /// The screens turned in the panel's frame, for a panel mounted on
+    /// its side: 0, 90 or 270 degrees clockwise. The image's to set.
+    pub rotate: Rotate,
     pub night_mode: NightMode,
     pub left_hand_drive: bool,
+    pub ui_size: UiSize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -179,18 +244,40 @@ pub struct CarPlay {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct AndroidAuto {
-    /// 1 = 800x480, 2 = 1280x720, 3 = 1920x1080.
+    /// 0 = auto, the smallest that covers the panel; 1 = 800x480,
+    /// 2 = 1280x720, 3 = 1920x1080.
     pub resolution: u32,
+    /// The largest of them this board's video memory carries: auto and a
+    /// chosen size stop at it. For the image, not on the screens.
+    pub max_resolution: u32,
     pub fps: u32,
+    /// The density the phone lays its screens out for: larger, larger
+    /// screens. 0 = auto, from the panel's physical size and the picture.
     pub dpi: u32,
     /// 0 = any phone that answers AOAP; set both to pin one.
     pub vendor_id: u32,
     pub product_id: u32,
     pub accessory_timeout_ms: u32,
     pub max_unacked: u32,
-    /// Offer only ChaCha20-Poly1305 for the TLS session: far cheaper than
-    /// AES-GCM on a CPU without AES instructions.
-    pub force_chacha20: bool,
+    /// The cipher offered for the TLS session.
+    pub cipher: Cipher,
+    /// The key `cipher` took over from, still read from the files that
+    /// have it and heeded while `cipher` is `auto`: true is `chacha20`,
+    /// false is `aes` (what it offered when off). Absent from new files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_chacha20: Option<bool>,
+}
+
+impl AndroidAuto {
+    /// `cipher`, or what an old file's `force-chacha20` says while
+    /// `cipher` is `auto`.
+    pub fn cipher(&self) -> Cipher {
+        match (self.cipher, self.force_chacha20) {
+            (Cipher::Auto, Some(true)) => Cipher::Chacha20,
+            (Cipher::Auto, Some(false)) => Cipher::Aes,
+            (cipher, _) => cipher,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -204,13 +291,33 @@ pub struct Wifi {
     pub ssid: String,
     pub passphrase: String,
     pub channel: u32,
+    /// The regulatory domain, two letters ("LU"); empty: none of ours. Set,
+    /// the hostapd.conf LEHU writes carries it (`country_code`, and
+    /// `ieee80211d=1`); a country picked on the screens is mirrored here.
+    pub country: String,
     pub ap_ip: String,
+}
+
+/// What `lehu-bt` reaches the Bluetooth chip through.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BluetoothBackend {
+    /// BlueZ over D-Bus.
+    #[default]
+    Bluez,
+    /// A chip with its own stack, behind the system's btlink daemon and
+    /// its Unix sockets: phones only, no input devices.
+    Btlink,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct Bluetooth {
     pub name: String,
+    pub backend: BluetoothBackend,
+    /// Where btlink's sockets are (`ctl.sock`, `aa.sock`, `iap2.sock`);
+    /// read only by the btlink backend.
+    pub btlink_dir: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -265,6 +372,11 @@ pub struct Decode {
     pub low_delay: bool,
     pub fast: bool,
     pub rendering_buffer: u32,
+    /// How many shown pictures stay with the display before their buffer
+    /// goes back to the decoder: 3, or 2 where memory is short; 1, the
+    /// one on the panel alone once its flip is done, where the display's
+    /// flip events can be trusted.
+    pub held_pictures: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +424,34 @@ pub struct Camera {
     pub fast_switch: bool,
     /// One entry per input; the array is replaced whole by a higher layer.
     pub inputs: Vec<CameraInput>,
+}
+
+impl Camera {
+    /// The key that switches to the camera and back, 0 for none: `key`,
+    /// unless it is one that moves around the screens, which would then
+    /// switch instead of doing its job (Enter set by mistake made every
+    /// press and mouse click open the camera).
+    pub fn switch_key(&self) -> u32 {
+        if navigation_key(self.key) {
+            0
+        } else {
+            self.key
+        }
+    }
+}
+
+/// The keys that move around the screens, as Linux key codes: the arrows,
+/// Enter, OK, Select, Space, Esc, Back, Backspace, Home and Menu, and the
+/// mouse and gamepad buttons that stand for them. Never the camera key.
+const NAVIGATION_KEYS: &[u32] = &[
+    1, 14, 28, 57, 96, 102, 103, 105, 106, 108, 127, 139, 158, 172, 352, 353, // keys
+    272, 273, 274, // mouse: left, right, middle
+    304, 305, 315, 316, 544, 545, 546, 547, // gamepad: south, east, start, mode, d-pad
+];
+
+/// Does this key move around the screens?
+pub fn navigation_key(code: u32) -> bool {
+    NAVIGATION_KEYS.contains(&code)
 }
 
 /// The offline map: tiles drawn on a PC by scripts/map-tiles.py.
@@ -378,6 +518,10 @@ pub struct Map {
     pub cursor_size: CursorSize,
     /// How the map is made while it turns. Settings > Map > While turning.
     pub turning: Turning,
+    /// For a head unit short of memory: the map holds its north-up
+    /// canvases or its heading-up frames, not both, and keeps as many
+    /// decoded tiles as one picture of the panel's size wants.
+    pub small_memory: bool,
 }
 
 /// A destination Map > Go to drove to: its name, the town it is in, and
@@ -439,11 +583,15 @@ impl Default for Display {
         Self {
             width: None,
             height: None,
+            width_mm: None,
+            height_mm: None,
             fps: 60,
             video_path: VideoPath::Auto,
             codec: VideoCodec::Auto,
+            rotate: Rotate::None,
             night_mode: NightMode::Auto,
             left_hand_drive: true,
+            ui_size: UiSize::Auto,
         }
     }
 }
@@ -461,14 +609,16 @@ impl Default for CarPlay {
 impl Default for AndroidAuto {
     fn default() -> Self {
         Self {
-            resolution: 1,
+            resolution: 0,
+            max_resolution: 3,
             fps: 30,
-            dpi: 120,
+            dpi: 0,
             vendor_id: 0,
             product_id: 0,
             accessory_timeout_ms: 5000,
             max_unacked: 16,
-            force_chacha20: true,
+            cipher: Cipher::Auto,
+            force_chacha20: None,
         }
     }
 }
@@ -482,6 +632,7 @@ impl Default for Wifi {
             ssid: "LEHU".into(),
             passphrase: "lehu1234".into(),
             channel: 6,
+            country: String::new(),
             ap_ip: "192.168.53.1".into(),
         }
     }
@@ -491,6 +642,8 @@ impl Default for Bluetooth {
     fn default() -> Self {
         Self {
             name: "LEHU".into(),
+            backend: BluetoothBackend::Bluez,
+            btlink_dir: "/run/btlink".into(),
         }
     }
 }
@@ -537,6 +690,7 @@ impl Default for Decode {
             low_delay: true,
             fast: true,
             rendering_buffer: 5,
+            held_pictures: 3,
         }
     }
 }
@@ -579,6 +733,7 @@ impl Default for Map {
             cursor: true,
             cursor_size: CursorSize::Medium,
             turning: Turning::Sharp,
+            small_memory: false,
         }
     }
 }
@@ -649,10 +804,17 @@ impl Settings {
         clamp(
             "android-auto.resolution",
             &mut self.android_auto.resolution,
+            0,
+            3,
+        );
+        clamp(
+            "android-auto.max-resolution",
+            &mut self.android_auto.max_resolution,
             1,
             3,
         );
         clamp("android-auto.fps", &mut self.android_auto.fps, 30, 60);
+        clamp("android-auto.dpi", &mut self.android_auto.dpi, 0, 640);
         clamp("display.fps", &mut self.display.fps, 24, 60);
         clamp("camera.input", &mut self.camera.input, 0, 3);
         clamp("update.port", &mut self.update.port, 1, 65535);
@@ -677,6 +839,20 @@ impl Settings {
             ));
             self.wifi.passphrase = Wifi::default().passphrase;
         }
+        // hostapd takes the code in capitals; anything else would be a
+        // line it refuses to start with.
+        let country = self.wifi.country.to_ascii_uppercase();
+        if !country.is_empty()
+            && (country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            notes.push(format!(
+                "wifi.country = {:?} is not a two-letter code, using none",
+                self.wifi.country
+            ));
+            self.wifi.country.clear();
+        } else {
+            self.wifi.country = country;
+        }
         if self.camera.inputs.len() > 4 {
             notes.push(format!(
                 "camera.inputs has {} entries, keeping 4",
@@ -700,7 +876,10 @@ impl Settings {
         let mut all = Settings::default();
         all.display.width = Some(0);
         all.display.height = Some(0);
+        all.display.width_mm = Some(0);
+        all.display.height_mm = Some(0);
         all.audio.volume = Some(0);
+        all.android_auto.force_chacha20 = Some(true);
         all.map.home = Some(MapPlace::default());
         all.map.work = Some(MapPlace::default());
         Table::try_from(all).expect("the schema serializes")
@@ -1130,6 +1309,58 @@ mod tests {
     }
 
     #[test]
+    fn the_rotations() {
+        for (degrees, rotate) in [(0, Rotate::None), (90, Rotate::Right), (270, Rotate::Left)] {
+            let s: Settings = toml::from_str(&format!("[display]\nrotate = {degrees}")).unwrap();
+            assert_eq!(s.display.rotate, rotate);
+        }
+        assert!(toml::from_str::<Settings>("[display]\nrotate = 180").is_err());
+        assert!(toml::from_str::<Settings>("[display]\nrotate = \"left\"").is_err());
+    }
+
+    #[test]
+    fn the_cipher_names_and_the_key_it_took_over_from() {
+        let aa = |text: &str| {
+            let table = parse(text, Path::new("test.toml")).unwrap();
+            assert_eq!(unknown_key(&table, &Settings::schema_table(), ""), None);
+            let mut merged = Settings::defaults_table();
+            merge(&mut merged, table);
+            let s: Settings = Value::Table(merged).try_into().unwrap();
+            s.android_auto
+        };
+        // Nothing said: the CPU decides.
+        assert_eq!(aa("").cipher(), Cipher::Auto);
+        assert_eq!(aa("").force_chacha20, None);
+        for (name, cipher) in [
+            ("auto", Cipher::Auto),
+            ("chacha20", Cipher::Chacha20),
+            ("aes", Cipher::Aes),
+            ("engine", Cipher::Engine),
+        ] {
+            let got = aa(&format!("[android-auto]\ncipher = \"{name}\""));
+            assert_eq!(got.cipher(), cipher);
+        }
+        assert!(toml::from_str::<Settings>("[android-auto]\ncipher = \"des\"").is_err());
+        // A file from before `cipher` loads and means what it meant.
+        let old = aa("[android-auto]\nforce-chacha20 = true");
+        assert_eq!(old.cipher(), Cipher::Chacha20);
+        let old = aa("[android-auto]\nforce-chacha20 = false");
+        assert_eq!(old.cipher(), Cipher::Aes);
+        // `cipher`, once said, is the one heeded.
+        let both = aa("[android-auto]\nforce-chacha20 = true\ncipher = \"aes\"");
+        assert_eq!(both.cipher(), Cipher::Aes);
+        let both = aa("[android-auto]\nforce-chacha20 = false\ncipher = \"chacha20\"");
+        assert_eq!(both.cipher(), Cipher::Chacha20);
+        let both = aa("[android-auto]\nforce-chacha20 = true\ncipher = \"engine\"");
+        assert_eq!(both.cipher(), Cipher::Engine);
+        // The old key is written back only where a file had it.
+        assert!(!to_toml(&Settings::default()).contains("force-chacha20"));
+        let mut kept = Settings::default();
+        kept.android_auto.force_chacha20 = Some(true);
+        assert!(to_toml(&kept).contains("force-chacha20 = true"));
+    }
+
+    #[test]
     fn the_shipped_file_is_the_defaults() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/lehu.toml");
         let text = fs::read_to_string(&path).unwrap();
@@ -1177,6 +1408,38 @@ mod tests {
             (RouteBy::Shortest, true)
         );
         assert!(toml::from_str::<Settings>("[map]\nroute-by = \"scenic\"").is_err());
+    }
+
+    #[test]
+    fn bluetooth_is_bluez_unless_btlink_is_asked_for() {
+        let bt = Settings::default().bluetooth;
+        assert_eq!(bt.backend, BluetoothBackend::Bluez);
+        assert_eq!(bt.btlink_dir, "/run/btlink");
+        let s: Settings =
+            toml::from_str("[bluetooth]\nbackend = \"btlink\"\nbtlink-dir = \"/tmp/b\"\n").unwrap();
+        assert_eq!(s.bluetooth.backend, BluetoothBackend::Btlink);
+        assert_eq!(s.bluetooth.btlink_dir, "/tmp/b");
+        assert_eq!(s.bluetooth.name, "LEHU", "the rest stays");
+        let s: Settings = toml::from_str("[bluetooth]\nbackend = \"bluez\"\n").unwrap();
+        assert_eq!(s.bluetooth.backend, BluetoothBackend::Bluez);
+        assert!(toml::from_str::<Settings>("[bluetooth]\nbackend = \"hci\"").is_err());
+        assert!(toml::from_str::<Settings>("[bluetooth]\nbtlink_dir = \"/x\"").is_err());
+    }
+
+    #[test]
+    fn the_country_is_none_unless_set_and_two_letters() {
+        assert_eq!(Settings::default().wifi.country, "");
+        let mut s: Settings = toml::from_str("[wifi]\ncountry = \"lu\"\n").unwrap();
+        assert!(s.normalize().is_empty());
+        assert_eq!(s.wifi.country, "LU", "written as hostapd takes it");
+        for bad in ["LUX", "L", "L1", "L\\nx"] {
+            let mut s: Settings =
+                toml::from_str(&format!("[wifi]\ncountry = \"{bad}\"\n")).unwrap();
+            let notes = s.normalize();
+            assert_eq!(notes.len(), 1, "{bad}: {notes:?}");
+            assert!(notes[0].starts_with("wifi.country"), "{notes:?}");
+            assert_eq!(s.wifi.country, "");
+        }
     }
 
     #[test]

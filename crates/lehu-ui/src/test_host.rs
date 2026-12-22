@@ -63,6 +63,11 @@ pub enum Call {
 
 pub struct TestHost {
     pub settings: Settings,
+    /// The largest Android Auto resolution the decoder takes.
+    pub android_tiers: u32,
+    /// The resolution Auto means on the panel.
+    pub android_auto_tier: u32,
+    pub android_auto_dpi: u32,
     pub user: UserFile,
     pub calls: Vec<Call>,
 
@@ -99,6 +104,8 @@ pub struct TestHost {
     /// takes the next stage queued (Finding while there is none).
     pub map_can_search: bool,
     pub map_names: Vec<Destination>,
+    /// What `map_next_letters` answers.
+    pub map_letters: Option<u32>,
     pub map_recent: Vec<Destination>,
     pub map_found: Vec<Destination>,
     /// The places of each kind there are, nearest first.
@@ -120,6 +127,7 @@ pub struct TestHost {
     pub map_voices: Vec<crate::host::MapVoice>,
     /// Over the map while there is no picture.
     pub map_note: String,
+    pub map_offered: bool,
     pub learned_key: Option<u32>,
 
     pub bt_available: bool,
@@ -173,6 +181,9 @@ impl TestHost {
         let loaded = settings::load(&paths).expect("the defaults load");
         Self {
             settings: loaded.settings,
+            android_tiers: 3,
+            android_auto_tier: 1,
+            android_auto_dpi: 134,
             user: loaded.user,
             calls: Vec::new(),
             status: String::new(),
@@ -198,6 +209,7 @@ impl TestHost {
             map_camera: None,
             map_can_search: false,
             map_names: Vec::new(),
+            map_letters: None,
             map_recent: Vec::new(),
             map_found: Vec::new(),
             map_nearby: Vec::new(),
@@ -212,6 +224,7 @@ impl TestHost {
             map_voice: true,
             map_voices: Vec::new(),
             map_note: String::new(),
+            map_offered: true,
             learned_key: None,
             bt_available: true,
             bt_gen: 1,
@@ -492,8 +505,24 @@ impl Host for TestHost {
         true
     }
 
+    fn android_tiers(&self) -> u32 {
+        self.android_tiers
+    }
+
+    fn android_auto_tier(&self) -> u32 {
+        self.android_auto_tier
+    }
+
+    fn android_auto_dpi(&self) -> u32 {
+        self.android_auto_dpi
+    }
+
     fn mouse_available(&self) -> bool {
         true
+    }
+
+    fn map_offered(&self) -> bool {
+        self.map_offered
     }
 
     fn map_away(&self) -> bool {
@@ -598,6 +627,10 @@ impl Host for TestHost {
 
     fn map_destinations(&self) -> &[Destination] {
         &self.map_found
+    }
+
+    fn map_next_letters(&self) -> Option<u32> {
+        self.map_letters
     }
 
     fn map_go(&mut self, index: usize) {

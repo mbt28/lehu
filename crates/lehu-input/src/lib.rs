@@ -198,6 +198,10 @@ pub struct Config {
     pub swap_xy: bool,
     pub invert_x: bool,
     pub invert_y: bool,
+    /// The screens are turned on the panel (`display.rotate`, where the
+    /// display does it): a touch on the panel is given where they drew. A
+    /// touchscreen that reports in the screens' frame is left alone.
+    pub rotate: lehu_core::rotate::Rotate,
     /// The camera key (evdev code), 0 for none.
     pub camera_key: u16,
     /// Where touch and keys go until [`Input::route`] is first called.
@@ -215,8 +219,9 @@ impl Config {
             swap_xy: s.touch.swap_xy,
             invert_x: s.touch.invert_x,
             invert_y: s.touch.invert_y,
+            rotate: lehu_core::rotate::Rotate::None,
             // Key codes fit; anything larger is no key and means none.
-            camera_key: u16::try_from(s.camera.key).unwrap_or(0),
+            camera_key: u16::try_from(s.camera.switch_key()).unwrap_or(0),
             route: Route::Screens,
             mouse: s.mouse.enabled,
             panel: (800, 480),

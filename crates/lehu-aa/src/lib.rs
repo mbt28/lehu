@@ -85,6 +85,7 @@
 //! (`Error::Bind`).
 
 pub mod aaw;
+pub mod afalg;
 pub mod aoap;
 pub mod cert;
 pub mod consts;

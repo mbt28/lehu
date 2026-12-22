@@ -4,7 +4,7 @@
 //! Night (day, night, auto), Power (reboot or power off, each asked first,
 //! or cancel: a knob has no Back) and Volume, whose level the knob turns;
 //! on Audio, the streams' levels, Audio buffer and Output; on Video, the
-//! frame rate; on Access point, Band, Width, Channel and Country; on the
+//! frame rate and the resolution; on Access point, Band, Width, Channel and Country; on the
 //! Phones screen, a phone's row (`devices`). Turns and arrows move along
 //! the options, stopping at the ends so a fast spin cannot land anywhere
 //! unexpected; Enter takes the one shown, Back leaves. A level applies at
@@ -12,7 +12,7 @@
 //! `FAST_PERCENT` a detent -- a list stepped through (Output, Channel,
 //! Country) only when Enter takes it.
 
-use lehu_core::settings::{BUFFER_MAX_MS, CursorSize, NightMode, Turning};
+use lehu_core::settings::{BUFFER_MAX_MS, CursorSize, NightMode, Turning, UiSize};
 use slint::SharedString;
 use toml::Value;
 
@@ -42,6 +42,10 @@ pub(super) enum Pick {
     Country,
     /// The phone's frame rate (Video).
     Fps,
+    /// The phone's resolution (Video): Auto, 480p, 720p, 1080p.
+    Resolution,
+    /// The density the phone draws for (Video): Auto and `DPIS`.
+    Dpi,
     /// The map's region (Settings > Map).
     Region,
     /// The spoken prompts' voice (Settings > Map).
@@ -50,6 +54,8 @@ pub(super) enum Pick {
     CursorSize,
     /// How the map is made while it turns (Settings > Map).
     Turning,
+    /// How large the screens are drawn (Video).
+    UiSize,
 }
 
 impl Pick {
@@ -70,6 +76,9 @@ impl Pick {
             18 => Pick::Voice,
             19 => Pick::CursorSize,
             20 => Pick::Turning,
+            21 => Pick::Resolution,
+            22 => Pick::Dpi,
+            23 => Pick::UiSize,
             _ => Pick::None,
         }
     }
@@ -93,6 +102,9 @@ impl Pick {
             Pick::Voice => 18,
             Pick::CursorSize => 19,
             Pick::Turning => 20,
+            Pick::Resolution => 21,
+            Pick::Dpi => 22,
+            Pick::UiSize => 23,
         }
     }
 
@@ -135,6 +147,21 @@ pub(super) fn night_label(mode: NightMode) -> &'static str {
 }
 
 /// The Night row's options, in order.
+/// The densities the Video screen offers after Auto.
+pub(super) const DPIS: [u32; 4] = [120, 160, 200, 240];
+
+/// The Density row's option for a setting: Auto for 0, else the nearest
+/// offered (a file may name any).
+pub(super) fn dpi_index(dpi: u32) -> i32 {
+    if dpi == 0 {
+        return 0;
+    }
+    let nearest = (0..DPIS.len())
+        .min_by_key(|&i| DPIS[i].abs_diff(dpi))
+        .unwrap_or(0);
+    nearest as i32 + 1
+}
+
 pub(super) fn night_index(mode: NightMode) -> i32 {
     match mode {
         NightMode::Day => 0,
@@ -149,6 +176,25 @@ pub(super) fn cursor_size_index(size: CursorSize) -> i32 {
         CursorSize::Small => 0,
         CursorSize::Medium => 1,
         CursorSize::Large => 2,
+    }
+}
+
+/// The Screen size row's options, in order.
+pub(super) fn ui_size_index(size: UiSize) -> i32 {
+    match size {
+        UiSize::Auto => 0,
+        UiSize::Normal => 1,
+        UiSize::Large => 2,
+        UiSize::Larger => 3,
+    }
+}
+
+fn ui_size_of(index: i32) -> UiSize {
+    match index {
+        1 => UiSize::Normal,
+        2 => UiSize::Large,
+        3 => UiSize::Larger,
+        _ => UiSize::Auto,
     }
 }
 
@@ -218,11 +264,18 @@ impl<H: Host> State<H> {
             Pick::Device => DEVICES,
             Pick::Volume | Pick::Buffer | Pick::Level(_) | Pick::Output => AUDIO,
             Pick::Band | Pick::Width | Pick::Channel | Pick::Country => ACCESS_POINT,
-            Pick::Night | Pick::Fps => VIDEO,
+            Pick::Night | Pick::Fps | Pick::Resolution | Pick::Dpi | Pick::UiSize => VIDEO,
             Pick::Power => SYSTEM,
             Pick::Region | Pick::Voice | Pick::CursorSize | Pick::Turning => MAP_SETTINGS,
             _ => SETTINGS,
         }
+    }
+
+    /// The Resolution row's option in force: Auto first, then the sizes;
+    /// the largest the decoder takes when the setting is beyond it.
+    pub(super) fn resolution_index(&self) -> i32 {
+        let tiers = self.host.android_tiers().clamp(1, 3);
+        self.host.settings().android_auto.resolution.min(tiers) as i32
     }
 
     /// How many options the picking row has side by side.
@@ -230,6 +283,9 @@ impl<H: Host> State<H> {
         match self.pick {
             Pick::Device => self.device_options(),
             Pick::Band | Pick::Fps => 2,
+            Pick::Resolution => self.host.android_tiers().clamp(1, 3) as i32 + 1,
+            Pick::Dpi => DPIS.len() as i32 + 1,
+            Pick::UiSize => 4,
             Pick::Width => self.ap_widths().len() as i32,
             _ if self.pick.listed() => self.pick_list.len() as i32,
             _ => 3,
@@ -266,8 +322,11 @@ impl<H: Host> State<H> {
                 Pick::Band | Pick::Width | Pick::Channel | Pick::Country => self.ap_start(row),
                 Pick::Night => Some(night_index(night)),
                 Pick::Fps => Some(i32::from(self.host.settings().android_auto.fps >= 60)),
+                Pick::Resolution => Some(self.resolution_index()),
+                Pick::Dpi => Some(dpi_index(self.host.settings().android_auto.dpi)),
                 Pick::CursorSize => Some(cursor_size_index(self.host.settings().map.cursor_size)),
                 Pick::Turning => Some(turning_index(self.host.settings().map.turning)),
+                Pick::UiSize => Some(ui_size_index(self.host.settings().display.ui_size)),
                 Pick::Power => Some(2), // Cancel: nothing goes down by accident
                 _ => Some(0),
             };
@@ -311,6 +370,24 @@ impl<H: Host> State<H> {
                         self.persist("android-auto.fps", Value::Integer(want));
                     }
                 }
+                Pick::Resolution => {
+                    let want = i64::from(taken.clamp(0, 3));
+                    if i64::from(self.host.settings().android_auto.resolution) != want {
+                        self.persist("android-auto.resolution", Value::Integer(want));
+                    }
+                }
+                Pick::Dpi => {
+                    let dpi = self.host.settings().android_auto.dpi;
+                    // The option in force stands, so a density a file
+                    // names between two of them is not rounded by a tap.
+                    if taken != dpi_index(dpi) {
+                        let want = match taken {
+                            1..=4 => DPIS[taken as usize - 1],
+                            _ => 0,
+                        };
+                        self.persist("android-auto.dpi", Value::Integer(i64::from(want)));
+                    }
+                }
                 Pick::CursorSize => {
                     let size = cursor_size_of(taken);
                     if size != self.host.settings().map.cursor_size {
@@ -318,6 +395,16 @@ impl<H: Host> State<H> {
                             // The map takes it at its next tick.
                             Ok(value) => self.persist("map.cursor-size", value),
                             Err(e) => log::error!("cursor size: {e}"),
+                        }
+                    }
+                }
+                Pick::UiSize => {
+                    let size = ui_size_of(taken);
+                    if size != self.host.settings().display.ui_size {
+                        match Value::try_from(size) {
+                            // Taken when LEHU starts again.
+                            Ok(value) => self.persist("display.ui-size", value),
+                            Err(e) => log::error!("screen size: {e}"),
                         }
                     }
                 }
